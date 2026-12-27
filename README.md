@@ -56,7 +56,7 @@ flowchart LR
   sw -- "no" --> host["host keeps input"]
   sw -- "yes" --> focus["Android focus"]
   focus --> hid["UHID reports"] --> sock["scrcpy control socket"] --> dev["Android"]
-  focus --> usb["USB AOA fallback"] --> dev
+  focus --> usb["USB AOA"] --> dev
   focus --> vp["virtual pointer bounds"] -- "return edge" --> host
   aud["audio-only scrcpy"] -. "optional" .-> host
 ```
@@ -95,10 +95,11 @@ nix run github:DivitMittal/android-kvm -- daemon
 The flake exports a package and a [Home Manager](https://github.com/nix-community/home-manager) module. Options are listed in the
 [configuration reference](https://github.com/DivitMittal/android-kvm/wiki/Configuration).
 
-### USB fallback without USB debugging
+### USB without debugging
 
-On Linux and macOS, set `network-address` to the paired wireless ADB target and
-add the phone's USB vendor ID, USB serial and display size to the config:
+On Linux and macOS, add the phone's USB vendor ID, USB serial and display size
+to `~/.config/android-kvm/config.toml`. Only add `network-address` if you also
+want to use an already paired wireless ADB target:
 
 ```toml
 network-address = "192.168.1.10:37123"
@@ -114,14 +115,46 @@ Connect an unlocked phone with a data cable. `android-kvm check --usb-aoa`
 registers the keyboard and mouse, sends neutral reports and removes both
 without capturing input. The host needs permission to open the USB device.
 
-Each swipe tries wireless first. If unavailable, only the configured phone
-can receive USB input. Unplugging during USB control returns focus to the
-host. Swipe again to retry wireless. AOA is input-only: it cannot discover
-rotation or screen size, control power, or forward audio.
+With `[usb-aoa]`, `android-kvm daemon` defaults to `--mode usb`: it never
+starts ADB or scrcpy. Unplugging returns focus to the host. AOA is input-only:
+it cannot discover rotation or screen size, control power, or forward audio.
+Without `[usb-aoa]` the original scrcpy backend remains the default.
+
+`--mode auto` tries USB on every swipe, then the configured wireless phone if
+USB is unavailable. `--mode wireless` skips USB. Both require `network-address`
+(`host:port` or the phone's `._adb-tls-connect._tcp` service name). Enable
+Wireless debugging on the phone for these modes. Audio runs only during
+scrcpy control when a mode is selected.
+
+### Omarchy bar widget
+
+The [Omarchy widget](https://github.com/nephilus/omarchy-android-kvm) needs
+the `feat/usb-aoa-fallback` branch of [this fork](https://github.com/nephilus/android-kvm/tree/feat/usb-aoa-fallback),
+not the upstream daemon. Configure `[usb-aoa]` and point the `android-kvm.service`
+user service at this build's `android-kvm daemon`. From the fork checkout:
+
+```sh
+mkdir -p ~/.config/systemd/user/android-kvm.service.d
+ln -s "$PWD/omarchy/android-kvm.service.d/omarchy.conf" ~/.config/systemd/user/android-kvm.service.d/
+systemctl --user daemon-reload
+systemctl --user restart android-kvm.service
+omarchy plugin add https://github.com/nephilus/omarchy-android-kvm.git --enable
+```
+
+Run `omarchy plugin update nephilus.android-kvm` to update the widget.
+This does not rebuild or restart the Android KVM daemon.
+
+Click the phone icon for **USB only**, **Auto (USB first)**, **Wireless only**
+or **Off**. Your selection stays active until you change it or the service
+restarts. The default at startup is **USB only**. **Off** stops edge capture.
+
+Auto and Wireless use a separate ADB server with mDNS auto-connect disabled.
+Select **USB only** or **Off** to stop that server. The widget does not change
+Android's Wireless debugging switch or stop other ADB servers.
 
 ## Constraints
 
-- One device per daemon. `adb` and `scrcpy` must be present on the host.
+- One device per daemon. Only the ADB backend requires `adb` and `scrcpy`.
 - Key rollover is limited to the six-key boot-style report.
 - The control protocol is internal to scrcpy and tied to the installed version.
 

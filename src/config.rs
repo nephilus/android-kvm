@@ -107,10 +107,10 @@ impl Config {
       if !cfg!(any(target_os = "linux", target_os = "macos")) {
         bail!("usb-aoa requires Linux or macOS");
       }
-      if self.network_address.is_none()
-        || self.effective_serial() != self.network_address.as_deref()
+      if self.network_address.is_some()
+        && self.effective_serial() != self.network_address.as_deref()
       {
-        bail!("usb-aoa fallback requires network-address without a different scrcpy.serial");
+        bail!("scrcpy.serial must not override the configured wireless phone with usb-aoa");
       }
       if usb.vendor_id == 0 || usb.serial.trim().is_empty() {
         bail!("usb-aoa requires a USB vendor-id and serial");
@@ -267,7 +267,7 @@ power-on-on-connect = true
 
   #[cfg(any(target_os = "linux", target_os = "macos"))]
   #[test]
-  fn usb_fallback_requires_specific_devices_and_usable_return_bounds() {
+  fn usb_aoa_needs_a_pinned_phone_and_bounds_but_not_wireless_debugging() {
     let mut config: Config = toml::from_str(
       r#"
 network-address = "adb-serial-random._adb-tls-connect._tcp"
@@ -288,6 +288,8 @@ height = 1968
     config.scrcpy.serial = Some("other-phone".into());
     assert!(config.validate().is_err());
     config.scrcpy.serial = None;
+    config.network_address = None;
+    config.validate().unwrap();
     config.usb_aoa.as_mut().unwrap().height = 4;
     assert!(config.validate().is_err());
     config.usb_aoa.as_mut().unwrap().height = 1968;

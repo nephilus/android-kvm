@@ -26,37 +26,102 @@ const ANDROID_CAPTURE_HANDLE: u64 = 1;
 const STAY_AWAKE_SETTING: &str = "stay_on_while_plugged_in";
 const STAY_AWAKE_WHILE_USB_CONNECTED: &str = "2";
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
+enum Mode {
+  Usb,
+  Auto,
+  Wireless,
+}
+
+#[derive(Debug, Default, clap::Args)]
+pub struct DaemonOptions {
+  /// Default: USB only with [usb-aoa], otherwise the configured ADB backend.
+  #[arg(long, value_enum, env = "ANDROID_KVM_MODE")]
+  mode: Option<Mode>,
+  /// Publish the selected mode and active transport for a local status bar.
+  #[arg(long, env = "ANDROID_KVM_STATUS_FILE")]
+  status_file: Option<std::path::PathBuf>,
+}
+
 pub struct Runtime {
   config: Config,
+  options: DaemonOptions,
 }
 
 impl Runtime {
-  pub fn new(config: Config) -> Self {
-    Self { config }
+  pub fn new(mut config: Config, mut options: DaemonOptions) -> Result<Self> {
+    if options.mode.is_none() && config.usb_aoa.is_some() {
+      options.mode = Some(Mode::Usb);
+    }
+    if matches!(options.mode, Some(Mode::Usb | Mode::Auto)) && config.usb_aoa.is_none() {
+      bail!("USB and Auto require [usb-aoa]");
+    }
+    if matches!(options.mode, Some(Mode::Wireless | Mode::Auto)) {
+      let address = config
+        .network_address
+        .as_deref()
+        .context("Wireless and Auto require network-address")?;
+      if config.effective_serial() != Some(address) {
+        bail!("scrcpy.serial must not override network-address in wireless modes");
+      }
+    }
+    // Audio is itself an ADB client. In selectable modes it may run only
+    // for the duration of an actual scrcpy session, never for USB AOA.
+    if options.mode.is_some() {
+      config.audio_always_on = false;
+    }
+    Ok(Self { config, options })
   }
 
-  pub fn command_preview(config: &Config) -> String {
-    let mut commands = vec![ScrcpyServerControl::command_preview(ScrcpyServerOptions {
+  pub fn command_preview(&self) -> String {
+    let config = &self.config;
+    let mut commands = Vec::new();
+    if let Some(usb) = &config.usb_aoa
+      && self.options.mode != Some(Mode::Wireless)
+    {
+      commands.push(format!(
+        "# USB AOA keyboard and mouse (vendor {:04x}, serial pinned, {}x{})",
+        usb.vendor_id, usb.width, usb.height
+      ));
+      if self.options.mode == Some(Mode::Usb) {
+        return commands.join("\n");
+      }
+      commands.push("# Wireless fallback".into());
+    }
+    commands.push(ScrcpyServerControl::command_preview(ScrcpyServerOptions {
       adb: &config.adb_binary,
       serial: config.effective_serial(),
       scrcpy_binary: &config.scrcpy.binary,
       server_path: config.scrcpy_server_path.as_deref(),
       port: config.control_port,
       power_on: config.power_on_on_connect,
-    })];
+    }));
 
     if let Some((binary, args)) = audio_command_parts(config) {
       let words = std::iter::once(binary.as_str()).chain(args.iter().map(String::as_str));
       commands.push(shell_words(words));
     }
 
-    if let Some(usb) = &config.usb_aoa {
-      commands.push(format!(
-        "# fallback: USB AOA keyboard and mouse (vendor {:04x}, serial pinned, {}x{}, no ADB)",
-        usb.vendor_id, usb.width, usb.height
-      ));
-    }
     commands.join("\n")
+  }
+
+  fn publish_status(&self, active: Option<&str>) {
+    let Some(path) = &self.options.status_file else {
+      return;
+    };
+    let mode = match self.options.mode {
+      Some(Mode::Usb) => "usb",
+      Some(Mode::Auto) => "auto",
+      Some(Mode::Wireless) => "wireless",
+      None => "adb",
+    };
+    let status = match active {
+      Some(transport) => format!("{mode} {transport}"),
+      None => mode.to_owned(),
+    };
+    if let Err(error) = std::fs::write(path, status) {
+      warn!(%error, "could not publish KVM status");
+    }
   }
 
   pub fn run(&self) -> Result<()> {
@@ -74,6 +139,9 @@ impl Runtime {
       .await
       .context("failed to create lan-mouse input capture backend")?;
     let result = self.watch_edge(&mut capture).await;
+    if let Some(path) = &self.options.status_file {
+      let _ = std::fs::remove_file(path);
+    }
     // libei requires async termination before drop, even on setup errors.
     let shutdown = capture
       .terminate()
@@ -91,7 +159,13 @@ impl Runtime {
       .await
       .context("failed to create Android edge capture")?;
 
-    info!(edge = ?self.config.android_edge, usb_aoa = self.config.usb_aoa.is_some(), "watching Android edge");
+    info!(
+      edge = ?self.config.android_edge,
+      mode = ?self.options.mode,
+      help = host_capture_help(),
+      "watching Android edge"
+    );
+    self.publish_status(None);
 
     let run = self.run_capture_loop(capture, || self.start_android_focus());
     // AOA devices outlive the USB handle. Drop the session on service stop,
@@ -122,6 +196,21 @@ impl Runtime {
     StartFuture: Future<Output = Result<S>>,
     CaptureError: std::error::Error + Send + Sync + 'static,
   {
+    // Let mDNS populate its cache before the first swipe. Discovery is
+    // opt-in; only a swipe that needs ADB issues a connect for this phone.
+    if matches!(self.options.mode, Some(Mode::Auto | Mode::Wireless))
+      && let Some(address) = self.config.network_address.as_deref()
+      && address.ends_with("._adb-tls-connect._tcp")
+    {
+      let result = tokio::process::Command::new(&self.config.adb_binary)
+        .arg("start-server")
+        .kill_on_drop(true)
+        .status()
+        .await;
+      if !matches!(result, Ok(status) if status.success()) {
+        warn!("ADB discovery unavailable; check the ADB installation");
+      }
+    }
     let _runtime_audio = if self.config.audio_always_on {
       self.start_audio()?.map(AudioSession::new)
     } else {
@@ -130,8 +219,6 @@ impl Runtime {
     let mut active: Option<S> = None;
     let mut pending_activation = None;
     let mut activation_deadline = tokio::time::Instant::now();
-    let mut idle_notice_logged = false;
-    let mut idle = tokio::time::interval(Duration::from_secs(5));
 
     loop {
       tokio::select! {
@@ -171,7 +258,6 @@ impl Runtime {
 
           match event {
             CaptureEvent::Begin if active.is_none() && pending_activation.is_none() => {
-              idle_notice_logged = false;
               activation_deadline = tokio::time::Instant::now() + Duration::from_millis(750);
               pending_activation = Some(SwipeActivation::new(
                 self.config.android_edge,
@@ -200,6 +286,7 @@ impl Runtime {
                     };
                     match start.await {
                       Ok(session) => {
+                        self.publish_status(Some(session.transport()));
                         active = Some(session);
                         self.log_focus_change(FocusTarget::Android);
                       }
@@ -231,17 +318,6 @@ impl Runtime {
           pending_activation = None;
           capture.release_capture().await?;
         }
-        _ = idle.tick(), if active.is_none()
-          && pending_activation.is_none()
-          && !idle_notice_logged =>
-        {
-          idle_notice_logged = true;
-          info!(
-            edge = ?self.config.android_edge,
-            help = host_capture_help(),
-            "waiting for edge capture",
-          );
-        }
       }
     }
 
@@ -249,36 +325,40 @@ impl Runtime {
   }
 
   async fn start_android_focus(&self) -> Result<ActiveSession> {
-    let primary = self.start_adb_focus().await;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(usb) = &self.config.usb_aoa {
-      return with_usb_fallback(primary, || {
-        let control = UsbAoa::open(usb)?;
-        let bounds = VirtualAndroidBounds {
-          width: usb.width,
-          height: usb.height,
-        };
-        Ok(ActiveSession {
-          control: HidControl::new(Transport::UsbAoa(control)),
-          pointer: VirtualAndroidPointer::new(
-            self.config.android_edge,
-            bounds,
-            self.config.release_pixels,
-          ),
-          audio: None,
-          stay_awake: None,
-        })
-      });
+      return select_transport(
+        self.options.mode,
+        || {
+          let control = UsbAoa::open(usb)?;
+          let bounds = VirtualAndroidBounds {
+            width: usb.width,
+            height: usb.height,
+          };
+          Ok(ActiveSession {
+            control: HidControl::new(Transport::UsbAoa(control)),
+            pointer: VirtualAndroidPointer::new(
+              self.config.android_edge,
+              bounds,
+              self.config.release_pixels,
+            ),
+            audio: None,
+            stay_awake: None,
+          })
+        },
+        || self.start_adb_focus(),
+      )
+      .await;
     }
-    primary
+    self.start_adb_focus().await
   }
 
   async fn start_adb_focus(&self) -> Result<ActiveSession> {
     if let Some(address) = self.config.network_address.as_deref() {
       let connect = adb_connect(&self.config.adb_binary, address);
-      if self.config.usb_aoa.is_some() {
+      if self.options.mode.is_some() {
         // Don't hold the desktop captive for a DNS/TCP timeout on a hotspot.
-        tokio::time::timeout(Duration::from_secs(1), connect)
+        tokio::time::timeout(Duration::from_secs(2), connect)
           .await
           .context("wireless ADB connection timed out")??;
       } else {
@@ -335,6 +415,7 @@ impl Runtime {
     if let Some(session) = active.take() {
       session.stop()?;
     }
+    self.publish_status(None);
     self.log_focus_change(FocusTarget::Host);
     Ok(())
   }
@@ -436,13 +517,20 @@ impl Runtime {
 
 // Choose anew at each swipe, never reroute a stream of held keys mid-session.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn with_usb_fallback<T>(primary: Result<T>, open_usb: impl FnOnce() -> Result<T>) -> Result<T> {
-  let Err(error) = primary else {
-    return primary;
-  };
-  let usb = open_usb().with_context(|| format!("ADB failed ({error:#}); USB AOA unavailable"))?;
-  info!(reason = %format!("{error:#}"), "using USB AOA keyboard and mouse");
-  Ok(usb)
+async fn select_transport<T>(
+  mode: Option<Mode>,
+  usb: impl FnOnce() -> Result<T>,
+  wireless: impl AsyncFnOnce() -> Result<T>,
+) -> Result<T> {
+  if mode == Some(Mode::Wireless) {
+    return wireless().await;
+  }
+  match usb() {
+    Err(error) if mode == Some(Mode::Auto) => wireless()
+      .await
+      .with_context(|| format!("USB AOA unavailable ({error:#}); wireless ADB failed")),
+    result => result,
+  }
 }
 
 trait CaptureRuntime<E>:
@@ -463,6 +551,8 @@ impl CaptureRuntime<input_capture::CaptureError> for InputCapture {
 }
 
 trait FocusSession {
+  fn transport(&self) -> &'static str;
+
   fn pointer_mut(&mut self) -> &mut VirtualAndroidPointer;
 
   fn move_mouse(&mut self, dx: i32, dy: i32) -> Result<()>;
@@ -624,6 +714,14 @@ impl Drop for StayAwakeGuard {
 }
 
 impl FocusSession for ActiveSession {
+  fn transport(&self) -> &'static str {
+    match self.control.transport {
+      Transport::Scrcpy(_) => "adb",
+      #[cfg(any(target_os = "linux", target_os = "macos"))]
+      Transport::UsbAoa(_) => "usb",
+    }
+  }
+
   fn pointer_mut(&mut self) -> &mut VirtualAndroidPointer {
     &mut self.pointer
   }
@@ -1051,7 +1149,9 @@ mod tests {
       ..Config::default()
     };
 
-    let preview = Runtime::command_preview(&config);
+    let preview = Runtime::new(config, DaemonOptions::default())
+      .unwrap()
+      .command_preview();
 
     assert!(preview.contains("adb-test -s device-1 push --sync '<scrcpy-server-from-scrcpy>'"));
     assert!(preview.contains("adb-test -s device-1 reverse 'localabstract:scrcpy_<random-scid>'"));
@@ -1078,7 +1178,9 @@ mod tests {
       ..Config::default()
     };
 
-    let preview = Runtime::command_preview(&config);
+    let preview = Runtime::new(config, DaemonOptions::default())
+      .unwrap()
+      .command_preview();
 
     assert!(preview.contains("adb-test -s phone.local:5555 push"));
     assert!(preview.contains(
@@ -1143,7 +1245,9 @@ WINDOW MANAGER DISPLAY CONTENTS
       ..Config::default()
     };
 
-    let preview = Runtime::command_preview(&config);
+    let preview = Runtime::new(config, DaemonOptions::default())
+      .unwrap()
+      .command_preview();
 
     assert!(preview.contains("power_on=true"));
   }
@@ -1495,31 +1599,96 @@ WINDOW MANAGER DISPLAY CONTENTS
 
   #[cfg(any(target_os = "linux", target_os = "macos"))]
   #[test]
-  fn wireless_wins_again_on_the_first_swipe_after_reconnection() {
-    let mut usb_starts = 0;
-    for (wireless, expected) in [(true, "adb"), (false, "usb"), (true, "adb")] {
-      let primary = wireless.then_some("adb").context("offline");
-      let chosen = with_usb_fallback(primary, || {
-        usb_starts += 1;
-        Ok("usb")
-      })
-      .unwrap();
-      assert_eq!(chosen, expected);
+  fn aoa_defaults_to_usb_even_with_wireless_and_always_on_audio_configured() {
+    let config = Config {
+      usb_aoa: Some(crate::config::UsbAoaConfig {
+        vendor_id: 0x04e8,
+        serial: "phone".into(),
+        width: 100,
+        height: 200,
+      }),
+      network_address: Some("phone.local:5555".into()),
+      ..Config::default()
+    };
+    let runtime = Runtime::new(config, DaemonOptions::default()).unwrap();
+    assert!(!runtime.config.audio_always_on);
+    let preview = runtime.command_preview();
+    assert!(preview.contains("USB AOA"));
+    assert!(!preview.contains("adb") && !preview.contains("scrcpy"));
+  }
+
+  #[test]
+  fn selecting_a_missing_transport_never_uses_an_unpinned_device() {
+    for mode in [Mode::Usb, Mode::Auto, Mode::Wireless] {
+      let options = DaemonOptions {
+        mode: Some(mode),
+        ..Default::default()
+      };
+      assert!(Runtime::new(Config::default(), options).is_err());
     }
-    assert_eq!(usb_starts, 1);
-    let error =
-      with_usb_fallback::<()>(Err(anyhow::anyhow!("offline")), || bail!("unplugged")).unwrap_err();
+  }
+
+  #[cfg(any(target_os = "linux", target_os = "macos"))]
+  #[tokio::test]
+  async fn single_transport_modes_never_try_the_other_backend() {
+    let error = select_transport::<()>(
+      Some(Mode::Usb),
+      || bail!("unplugged"),
+      async || panic!("started ADB"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.to_string(), "unplugged");
+    let result = select_transport(
+      Some(Mode::Wireless),
+      || panic!("opened USB"),
+      async || Ok("adb"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, "adb");
+  }
+
+  #[cfg(any(target_os = "linux", target_os = "macos"))]
+  #[tokio::test]
+  async fn auto_tries_usb_first_on_every_swipe_and_only_falls_back_when_needed() {
+    let mut adb_starts = 0;
+    for (plugged, expected) in [(true, "usb"), (false, "adb"), (true, "usb")] {
+      let result = select_transport(
+        Some(Mode::Auto),
+        || plugged.then_some("usb").context("unplugged"),
+        async || {
+          adb_starts += 1;
+          Ok("adb")
+        },
+      )
+      .await
+      .unwrap();
+      assert_eq!(result, expected);
+    }
+    assert_eq!(adb_starts, 1);
+    let error = select_transport::<()>(
+      Some(Mode::Auto),
+      || bail!("unplugged"),
+      async || bail!("offline"),
+    )
+    .await
+    .unwrap_err();
     let message = format!("{error:#}");
     assert!(message.contains("offline") && message.contains("unplugged"));
   }
 
   #[tokio::test(flavor = "current_thread")]
   async fn input_loss_during_homing_active_use_or_idle_releases_host_and_allows_reentry() {
-    let runtime = Runtime::new(Config {
-      audio_always_on: false,
-      activation_pixels: 1,
-      ..Config::default()
-    });
+    let runtime = Runtime::new(
+      Config {
+        audio_always_on: false,
+        activation_pixels: 1,
+        ..Config::default()
+      },
+      DaemonOptions::default(),
+    )
+    .unwrap();
     let releases = Rc::new(Cell::new(0));
     let stops = Rc::new(Cell::new(0));
     let motion = |dx| {
@@ -1578,10 +1747,14 @@ WINDOW MANAGER DISPLAY CONTENTS
 
   #[tokio::test(flavor = "current_thread")]
   async fn offline_phone_releases_capture_and_allows_another_swipe() {
-    let runtime = Runtime::new(Config {
-      audio_always_on: false,
-      ..Config::default()
-    });
+    let runtime = Runtime::new(
+      Config {
+        audio_always_on: false,
+        ..Config::default()
+      },
+      DaemonOptions::default(),
+    )
+    .unwrap();
     let releases = Rc::new(Cell::new(0));
     let swipe = CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
       time: 0,
@@ -1614,7 +1787,7 @@ WINDOW MANAGER DISPLAY CONTENTS
     };
     config.scrcpy.audio_enabled = false;
     let session_config = config.clone();
-    let runtime = Runtime::new(config);
+    let runtime = Runtime::new(config, DaemonOptions::default()).unwrap();
     let releases = Rc::new(Cell::new(0));
     let starts = Rc::new(Cell::new(0));
     let stops = Rc::new(Cell::new(0));
@@ -1682,7 +1855,7 @@ WINDOW MANAGER DISPLAY CONTENTS
     };
     config.scrcpy.audio_enabled = false;
     let session_config = config.clone();
-    let runtime = Runtime::new(config);
+    let runtime = Runtime::new(config, DaemonOptions::default()).unwrap();
     let releases = Rc::new(Cell::new(0));
     let starts = Rc::new(Cell::new(0));
     let stops = Rc::new(Cell::new(0));
@@ -1830,6 +2003,10 @@ WINDOW MANAGER DISPLAY CONTENTS
   }
 
   impl FocusSession for FakeSession {
+    fn transport(&self) -> &'static str {
+      "adb"
+    }
+
     fn pointer_mut(&mut self) -> &mut VirtualAndroidPointer {
       &mut self.pointer
     }

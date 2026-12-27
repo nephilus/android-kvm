@@ -35,9 +35,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-  /// Start the configured scrcpy backend as a long-running daemon.
+  /// Watch the screen edge for swipes to Android.
   Daemon {
-    /// Print the scrcpy command without executing it.
+    #[command(flatten)]
+    options: runtime::DaemonOptions,
+    /// Preview the selected transports without capturing input.
     #[arg(long)]
     dry_run: bool,
   },
@@ -63,15 +65,13 @@ fn main() -> Result<()> {
   config.validate()?;
 
   match cli.command {
-    Command::Daemon { dry_run } => {
+    Command::Daemon { dry_run, options } => {
+      let runtime = Runtime::new(config, options)?;
       if dry_run {
-        println!("{}", Runtime::command_preview(&config));
+        println!("{}", runtime.command_preview());
         return Ok(());
       }
-
-      Runtime::new(config)
-        .run()
-        .context("android-kvm runtime failed")
+      runtime.run().context("android-kvm runtime failed")
     }
     Command::PrintConfig => {
       println!("{}", toml::to_string_pretty(&config)?);
