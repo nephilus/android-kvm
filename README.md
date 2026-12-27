@@ -43,7 +43,7 @@
 
 An edge-triggered software KVM that treats an Android device as an adjacent
 display. Host input is captured at the compositor or OS layer and injected as
-virtual HID devices over [ADB](https://developer.android.com/tools/adb), with no app installed on the device. It keeps
+virtual HID devices over [ADB](https://developer.android.com/tools/adb) or USB AOA, with no app installed on the device. It keeps
 [lan-mouse](https://github.com/feschber/lan-mouse)'s interaction model and
 replaces the peer with [scrcpy](https://github.com/Genymobile/scrcpy)'s control
 channel.
@@ -56,6 +56,7 @@ flowchart LR
   sw -- "no" --> host["host keeps input"]
   sw -- "yes" --> focus["Android focus"]
   focus --> hid["UHID reports"] --> sock["scrcpy control socket"] --> dev["Android"]
+  focus --> usb["USB AOA fallback"] --> dev
   focus --> vp["virtual pointer bounds"] -- "return edge" --> host
   aud["audio-only scrcpy"] -. "optional" .-> host
 ```
@@ -93,6 +94,30 @@ nix run github:DivitMittal/android-kvm -- daemon
 
 The flake exports a package and a [Home Manager](https://github.com/nix-community/home-manager) module. Options are listed in the
 [configuration reference](https://github.com/DivitMittal/android-kvm/wiki/Configuration).
+
+### USB fallback without USB debugging
+
+On Linux and macOS, set `network-address` to the paired wireless ADB target and
+add the phone's USB vendor ID, USB serial and display size to the config:
+
+```toml
+network-address = "192.168.1.10:37123"
+
+[usb-aoa]
+vendor-id = 0x04e8
+serial = "YOUR_PHONE_USB_SERIAL"
+width = 2184
+height = 1968
+```
+
+Connect an unlocked phone with a data cable. `android-kvm check --usb-aoa`
+registers the keyboard and mouse, sends neutral reports and removes both
+without capturing input. The host needs permission to open the USB device.
+
+Each swipe tries wireless first. If unavailable, only the configured phone
+can receive USB input. Unplugging during USB control returns focus to the
+host. Swipe again to retry wireless. AOA is input-only: it cannot discover
+rotation or screen size, control power, or forward audio.
 
 ## Constraints
 

@@ -5,39 +5,21 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use keycode::{KeyMap, KeyMapping, KeyState, KeyboardState};
 use tracing::debug;
 
+use crate::hid::{
+  HID_ID_KEYBOARD, HID_ID_MOUSE, HidTransport, KEYBOARD_REPORT_DESC, MOUSE_REPORT_DESC,
+};
 use crate::scrcpy::shell_words;
 
 const TYPE_UHID_CREATE: u8 = 12;
 const TYPE_UHID_INPUT: u8 = 13;
 const TYPE_UHID_DESTROY: u8 = 14;
-const HID_ID_KEYBOARD: u16 = 1;
-const HID_ID_MOUSE: u16 = 2;
-const KEYBOARD_ROLLOVER: usize = 6;
 const SERVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVER_ACCEPT_POLL: Duration = Duration::from_millis(25);
 
-const MOUSE_REPORT_DESC: &[u8] = &[
-  0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05,
-  0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x03, 0x81, 0x01,
-  0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x03,
-  0x81, 0x06, 0x05, 0x0C, 0x0A, 0x38, 0x02, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81,
-  0x06, 0xC0, 0xC0,
-];
-
-const KEYBOARD_REPORT_DESC: &[u8] = &[
-  0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01,
-  0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x75, 0x08, 0x95, 0x01, 0x81, 0x01, 0x05, 0x08, 0x19, 0x01,
-  0x29, 0x05, 0x75, 0x01, 0x95, 0x05, 0x91, 0x02, 0x75, 0x03, 0x95, 0x01, 0x91, 0x01, 0x05, 0x07,
-  0x19, 0x00, 0x29, 0x65, 0x15, 0x00, 0x25, 0x65, 0x75, 0x08, 0x95, 0x06, 0x81, 0x00, 0xC0,
-];
-
-pub struct ScrcpyControl<W> {
+struct ScrcpyControl<W> {
   writer: W,
-  buttons: u8,
-  keyboard: KeyboardState,
 }
 
 pub struct ScrcpyServerControl {
@@ -46,6 +28,7 @@ pub struct ScrcpyServerControl {
   adb: String,
   serial: Option<String>,
   socket_name: String,
+  stopped: bool,
 }
 
 pub struct ScrcpyServerOptions<'a> {
@@ -72,6 +55,7 @@ impl ScrcpyServerControl {
     [
       shell_words(adb_words(options.adb, options.serial).chain([
         "push",
+        "--sync",
         host_server_path,
         device_server_path,
       ])),
@@ -119,6 +103,7 @@ impl ScrcpyServerControl {
       adb_command(options.adb, options.serial)
         .args([
           "push",
+          "--sync",
           server_path
             .to_str()
             .context("non-utf8 scrcpy server path")?,
@@ -171,6 +156,7 @@ impl ScrcpyServerControl {
         "cleanup=false",
         &power_on,
       ])
+      .stdin(Stdio::null())
       .stderr(Stdio::piped())
       .spawn()
       .with_context(|| format!("failed to start scrcpy server with {}", options.adb))?;
@@ -184,12 +170,28 @@ impl ScrcpyServerControl {
       .set_write_timeout(Some(Duration::from_secs(2)))
       .context("failed to configure control socket timeout")?;
 
-    // UHID keyboard/mouse devices are created per focus-cycle (see
-    // `create_devices`) so the Android cursor appears on focus and the
-    // soft-keyboard still works while the host retains focus. Keeping the
-    // server itself alive across cycles avoids the multi-second startup that
-    // otherwise lets edge motion accumulate and burst in on entry.
-    let control = ScrcpyControl::new(stream);
+    // Devices live for this focus cycle. Android exposes the pointer while
+    // the UHID mouse exists; both devices are destroyed before the server
+    // stops so the soft keyboard is usable again on the host.
+    let mut control = ScrcpyControl::new(stream);
+    if let Err(error) = control
+      .create_mouse()
+      .and_then(|_| control.create_keyboard())
+      .context("failed to create UHID input devices")
+    {
+      if let Err(kill_error) = process.kill() {
+        debug!(error = %kill_error, "failed to kill scrcpy server after UHID setup failure");
+      }
+      let _ = process.wait();
+      let _ = adb_command(options.adb, options.serial)
+        .args([
+          "reverse",
+          "--remove",
+          &format!("localabstract:{socket_name}"),
+        ])
+        .status();
+      return Err(error);
+    }
 
     Ok(Self {
       process,
@@ -197,38 +199,19 @@ impl ScrcpyServerControl {
       adb: options.adb.to_string(),
       serial: options.serial.map(str::to_string),
       socket_name,
+      stopped: false,
     })
   }
 
-  pub fn move_mouse(&mut self, dx: i32, dy: i32) -> Result<()> {
-    self
-      .control
-      .move_mouse(dx, dy)
-      .context("failed to send UHID mouse motion")
-  }
-
-  pub fn set_mouse_button(&mut self, button: MouseButton, pressed: bool) -> Result<()> {
-    self
-      .control
-      .set_mouse_button(button, pressed)
-      .context("failed to send UHID mouse button")
-  }
-
-  pub fn scroll_mouse(&mut self, hscroll: i32, vscroll: i32) -> Result<()> {
-    self
-      .control
-      .scroll_mouse(hscroll, vscroll)
-      .context("failed to send UHID mouse scroll")
-  }
-
-  pub fn set_key(&mut self, linux_key: u32, pressed: bool) -> Result<()> {
-    self
-      .control
-      .set_key(linux_key, pressed)
-      .context("failed to send UHID keyboard input")
+  pub fn send_report(&mut self, id: u16, data: &[u8]) -> Result<()> {
+    self.control.send_report(id, data)
   }
 
   pub fn stop(&mut self) -> Result<()> {
+    if self.stopped {
+      return Ok(());
+    }
+    self.stopped = true;
     if let Err(e) = self.control.destroy_keyboard() {
       debug!(error = %e, "failed to send UHID keyboard destroy during stop");
     }
@@ -262,12 +245,8 @@ impl Drop for ScrcpyServerControl {
 }
 
 impl<W: Write> ScrcpyControl<W> {
-  pub fn new(writer: W) -> Self {
-    Self {
-      writer,
-      buttons: 0,
-      keyboard: KeyboardState::new(Some(KEYBOARD_ROLLOVER)),
-    }
+  fn new(writer: W) -> Self {
+    Self { writer }
   }
 
   pub fn create_keyboard(&mut self) -> io::Result<()> {
@@ -290,30 +269,6 @@ impl<W: Write> ScrcpyControl<W> {
     self.writer.write_all(&msg)
   }
 
-  pub fn move_mouse(&mut self, dx: i32, dy: i32) -> io::Result<()> {
-    for (dx, dy) in split_motion(dx, dy) {
-      self.input([self.buttons, dx as u8, dy as u8, 0, 0])?;
-    }
-    Ok(())
-  }
-
-  pub fn set_mouse_button(&mut self, button: MouseButton, pressed: bool) -> io::Result<()> {
-    if pressed {
-      self.buttons |= button.bit();
-    } else {
-      self.buttons &= !button.bit();
-    }
-
-    self.input([self.buttons, 0, 0, 0, 0])
-  }
-
-  pub fn scroll_mouse(&mut self, hscroll: i32, vscroll: i32) -> io::Result<()> {
-    for (hscroll, vscroll) in split_motion(hscroll, vscroll) {
-      self.input([self.buttons, 0, 0, vscroll as u8, hscroll as u8])?;
-    }
-    Ok(())
-  }
-
   pub fn destroy_mouse(&mut self) -> io::Result<()> {
     self.destroy_hid(HID_ID_MOUSE)
   }
@@ -328,84 +283,21 @@ impl<W: Write> ScrcpyControl<W> {
     write_u16(&mut msg, id);
     self.writer.write_all(&msg)
   }
-
-  pub fn set_key(&mut self, linux_key: u32, pressed: bool) -> io::Result<()> {
-    let Some(key) = keyboard_key(linux_key) else {
-      return Ok(());
-    };
-
-    self.keyboard.update_key(
-      key,
-      if pressed {
-        KeyState::Pressed
-      } else {
-        KeyState::Released
-      },
-    );
-
-    self.keyboard_input()
-  }
-
-  fn keyboard_input(&mut self) -> io::Result<()> {
-    let data = self.keyboard.usb_input_report().to_vec();
-    self.hid_input(HID_ID_KEYBOARD, &data)
-  }
-
-  fn input(&mut self, data: [u8; 5]) -> io::Result<()> {
-    self.hid_input(HID_ID_MOUSE, &data)
-  }
-
-  fn hid_input(&mut self, id: u16, data: &[u8]) -> io::Result<()> {
-    let mut msg = Vec::with_capacity(10);
-    msg.push(TYPE_UHID_INPUT);
-    write_u16(&mut msg, id);
-    write_u16(&mut msg, data.len() as u16);
-    msg.extend_from_slice(data);
-    self.writer.write_all(&msg)
-  }
 }
 
-fn keyboard_key(linux_key: u32) -> Option<KeyMap> {
-  let linux_key = u16::try_from(linux_key).ok()?;
-  KeyMap::from_key_mapping(KeyMapping::Evdev(linux_key)).ok()
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MouseButton {
-  Left,
-  Right,
-  Middle,
-  Back,
-  Forward,
-}
-
-impl MouseButton {
-  fn bit(self) -> u8 {
-    match self {
-      Self::Left => 1 << 0,
-      Self::Right => 1 << 1,
-      Self::Middle => 1 << 2,
-      Self::Back => 1 << 3,
-      Self::Forward => 1 << 4,
-    }
+impl<W: Write> HidTransport for ScrcpyControl<W> {
+  fn send_report(&mut self, id: u16, data: &[u8]) -> Result<()> {
+    // Five-byte scrcpy header plus a mouse (5) or boot keyboard (8) report.
+    let mut msg = [0; 5 + 8];
+    msg[0] = TYPE_UHID_INPUT;
+    msg[1..3].copy_from_slice(&id.to_be_bytes());
+    msg[3..5].copy_from_slice(&(data.len() as u16).to_be_bytes());
+    msg[5..5 + data.len()].copy_from_slice(data);
+    self
+      .writer
+      .write_all(&msg[..5 + data.len()])
+      .context("failed to send UHID input")
   }
-}
-
-fn split_motion(dx: i32, dy: i32) -> impl Iterator<Item = (i8, i8)> {
-  let steps = ((dx.abs().max(dy.abs()) + 126) / 127).max(1);
-  let mut emitted = 0;
-
-  std::iter::from_fn(move || {
-    if emitted >= steps {
-      return None;
-    }
-
-    let remaining = steps - emitted;
-    let x = (dx - emitted * dx / steps) / remaining;
-    let y = (dy - emitted * dy / steps) / remaining;
-    emitted += 1;
-    Some((x.clamp(-127, 127) as i8, y.clamp(-127, 127) as i8))
-  })
 }
 
 fn write_u16(buf: &mut Vec<u8>, value: u16) {
@@ -422,25 +314,35 @@ pub(crate) fn adb_command(adb: &str, serial: Option<&str>) -> Command {
 
 /// Connects adb to a device already reachable over the network (having been
 /// paired/enabled by the user beforehand). `adb connect` exits 0 even when it
-/// fails, so success is determined from its own status message.
-pub(crate) fn adb_connect(adb: &str, address: &str) -> Result<()> {
-  let output = Command::new(adb)
-    .args(["connect", address])
-    .output()
-    .with_context(|| format!("failed to execute {adb} connect {address}"))?;
-  ensure_success(output.status, "adb connect")?;
-
-  let message = String::from_utf8_lossy(&output.stdout);
-  let message = message.trim();
-  if !adb_connect_succeeded(message) {
-    bail!("adb connect {address} failed: {message}");
+/// fails, so success is also verified through the device state.
+pub(crate) async fn adb_connect(adb: &str, address: &str) -> Result<()> {
+  let connected = || async {
+    let state = tokio::process::Command::from(adb_command(adb, Some(address)))
+      .arg("get-state")
+      .kill_on_drop(true)
+      .output()
+      .await
+      .with_context(|| format!("failed to check state of {address}"))?;
+    Ok::<_, anyhow::Error>(state.status.success() && state.stdout.trim_ascii() == b"device")
+  };
+  if connected().await? {
+    return Ok(());
   }
 
+  let output = tokio::process::Command::new(adb)
+    .args(["connect", address])
+    .kill_on_drop(true)
+    .output()
+    .await
+    .with_context(|| format!("failed to execute {adb} connect {address}"))?;
+  if !connected().await? {
+    bail!(
+      "wireless ADB device {address} unavailable: {} {}",
+      String::from_utf8_lossy(&output.stdout).trim(),
+      String::from_utf8_lossy(&output.stderr).trim(),
+    );
+  }
   Ok(())
-}
-
-fn adb_connect_succeeded(message: &str) -> bool {
-  message.starts_with("connected to") || message.starts_with("already connected to")
 }
 
 fn scrcpy_bool_option(name: &str, enabled: bool) -> String {
@@ -577,6 +479,11 @@ fn which(binary: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::hid::{HidControl, MouseButton};
+
+  fn input(out: &mut Vec<u8>) -> HidControl<ScrcpyControl<&mut Vec<u8>>> {
+    HidControl::new(ScrcpyControl::new(out))
+  }
 
   #[test]
   fn serializes_mouse_create_message() {
@@ -592,7 +499,7 @@ mod tests {
   #[test]
   fn serializes_mouse_motion_input_message() {
     let mut out = Vec::new();
-    ScrcpyControl::new(&mut out).move_mouse(5, -4).unwrap();
+    input(&mut out).move_mouse(5, -4).unwrap();
 
     assert_eq!(
       out,
@@ -614,7 +521,7 @@ mod tests {
   #[test]
   fn serializes_mouse_button_message() {
     let mut out = Vec::new();
-    ScrcpyControl::new(&mut out)
+    input(&mut out)
       .set_mouse_button(MouseButton::Left, true)
       .unwrap();
 
@@ -641,7 +548,7 @@ mod tests {
   #[test]
   fn serializes_keyboard_key_message() {
     let mut out = Vec::new();
-    ScrcpyControl::new(&mut out).set_key(30, true).unwrap();
+    input(&mut out).set_key(30, true).unwrap();
 
     assert_eq!(
       out,
@@ -666,7 +573,7 @@ mod tests {
   #[test]
   fn maps_evdev_number_and_symbol_keys_to_usb_hid_usages() {
     let mut out = Vec::new();
-    let mut control = ScrcpyControl::new(&mut out);
+    let mut control = input(&mut out);
 
     control.set_key(2, true).unwrap();
     control.set_key(2, false).unwrap();
@@ -680,7 +587,7 @@ mod tests {
   #[test]
   fn maps_evdev_modifiers_to_usb_hid_modifier_byte() {
     let mut out = Vec::new();
-    let mut control = ScrcpyControl::new(&mut out);
+    let mut control = input(&mut out);
 
     control.set_key(42, true).unwrap();
     control.set_key(30, true).unwrap();
@@ -692,37 +599,9 @@ mod tests {
   #[test]
   fn maps_esc_to_usb_hid_instead_of_release_shortcut() {
     let mut out = Vec::new();
-    ScrcpyControl::new(&mut out).set_key(1, true).unwrap();
+    input(&mut out).set_key(1, true).unwrap();
 
     assert_eq!(keyboard_report_at(&out, 0), [0, 0, 0x29, 0, 0, 0, 0, 0]);
-  }
-
-  #[test]
-  fn splits_large_motion() {
-    let parts = split_motion(300, -300).collect::<Vec<_>>();
-
-    assert!(parts.len() > 1);
-    assert_eq!(parts.iter().map(|(x, _)| *x as i32).sum::<i32>(), 300);
-    assert_eq!(parts.iter().map(|(_, y)| *y as i32).sum::<i32>(), -300);
-  }
-
-  #[test]
-  fn split_motion_keeps_exact_i8_boundaries_in_one_report() {
-    assert_eq!(
-      split_motion(127, -127).collect::<Vec<_>>(),
-      vec![(127, -127)]
-    );
-  }
-
-  #[test]
-  fn split_motion_splits_just_past_i8_boundaries() {
-    let positive = split_motion(128, 0).collect::<Vec<_>>();
-    let negative = split_motion(-128, 0).collect::<Vec<_>>();
-
-    assert_eq!(positive, vec![(64, 0), (64, 0)]);
-    assert_eq!(positive.iter().map(|(x, _)| *x as i32).sum::<i32>(), 128);
-    assert_eq!(negative, vec![(-64, 0), (-64, 0)]);
-    assert_eq!(negative.iter().map(|(x, _)| *x as i32).sum::<i32>(), -128);
   }
 
   #[test]
@@ -736,7 +615,7 @@ mod tests {
       power_on: false,
     });
 
-    assert!(preview.contains("adb-test -s device-1 push /tmp/scrcpy-server"));
+    assert!(preview.contains("adb-test -s device-1 push --sync /tmp/scrcpy-server"));
     assert!(
       preview
         .contains("adb-test -s device-1 reverse 'localabstract:scrcpy_<random-scid>' tcp:27183")
@@ -759,24 +638,6 @@ mod tests {
     });
 
     assert!(preview.contains("power_on=true"));
-  }
-
-  #[test]
-  fn recognizes_successful_adb_connect_messages() {
-    assert!(adb_connect_succeeded("connected to 192.168.1.23:5555"));
-    assert!(adb_connect_succeeded(
-      "already connected to 192.168.1.23:5555"
-    ));
-  }
-
-  #[test]
-  fn rejects_failed_adb_connect_messages() {
-    assert!(!adb_connect_succeeded(
-      "failed to connect to '192.168.1.23:5555': Connection refused"
-    ));
-    assert!(!adb_connect_succeeded(
-      "unable to connect to 192.168.1.23:5555"
-    ));
   }
 
   #[cfg(unix)]

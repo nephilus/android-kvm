@@ -9,6 +9,16 @@ use crate::edge::Edge;
 use crate::scrcpy::ScrcpyConfig;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct UsbAoaConfig {
+  pub vendor_id: u16,
+  pub serial: String,
+  // AOA is input-only; display geometry cannot be queried over this transport.
+  pub width: i32,
+  pub height: i32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Config {
   pub android_edge: Edge,
@@ -16,11 +26,13 @@ pub struct Config {
   pub release_pixels: u32,
   pub poll_interval_ms: u64,
   pub pointer_scale: f32,
+  pub android_pointer_gain: f32,
   pub audio_always_on: bool,
   pub keep_awake_while_connected: bool,
   pub power_on_on_connect: bool,
   pub adb_binary: String,
   pub network_address: Option<String>,
+  pub usb_aoa: Option<UsbAoaConfig>,
   pub android_width: Option<i32>,
   pub android_height: Option<i32>,
   pub scrcpy_server_path: Option<String>,
@@ -36,11 +48,13 @@ impl Default for Config {
       release_pixels: 4,
       poll_interval_ms: 16,
       pointer_scale: 1.0,
+      android_pointer_gain: 1.0,
       audio_always_on: true,
       keep_awake_while_connected: true,
       power_on_on_connect: false,
       adb_binary: "adb".to_string(),
       network_address: None,
+      usb_aoa: None,
       android_width: None,
       android_height: None,
       scrcpy_server_path: None,
@@ -77,6 +91,9 @@ impl Config {
     if !self.pointer_scale.is_finite() || self.pointer_scale <= 0.0 {
       bail!("pointer-scale must be a finite number greater than 0");
     }
+    if !self.android_pointer_gain.is_finite() || self.android_pointer_gain <= 0.0 {
+      bail!("android-pointer-gain must be a finite number greater than 0");
+    }
     if self.poll_interval_ms == 0 {
       bail!("poll-interval-ms must be greater than 0");
     }
@@ -85,6 +102,22 @@ impl Config {
     }
     if let Some(address) = &self.network_address {
       validate_network_address(address)?;
+    }
+    if let Some(usb) = &self.usb_aoa {
+      if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        bail!("usb-aoa requires Linux or macOS");
+      }
+      if self.network_address.is_none()
+        || self.effective_serial() != self.network_address.as_deref()
+      {
+        bail!("usb-aoa fallback requires network-address without a different scrcpy.serial");
+      }
+      if usb.vendor_id == 0 || usb.serial.trim().is_empty() {
+        bail!("usb-aoa requires a USB vendor-id and serial");
+      }
+      if i64::from(self.release_pixels) >= i64::from(usb.width.min(usb.height)) {
+        bail!("usb-aoa width and height must be larger than release-pixels");
+      }
     }
     if self.scrcpy.binary.is_empty() {
       bail!("scrcpy.binary must not be empty");
@@ -129,9 +162,18 @@ fn default_config_path() -> Option<PathBuf> {
 }
 
 fn validate_network_address(address: &str) -> Result<()> {
-  let (host, port) = address
-    .rsplit_once(':')
-    .with_context(|| format!("network-address {address:?} must be in host:port form"))?;
+  // ADB resolves the TLS service instance even after Android changes its port.
+  if let Some(instance) = address.strip_suffix("._adb-tls-connect._tcp")
+    && !instance.is_empty()
+    && instance
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+  {
+    return Ok(());
+  }
+  let (host, port) = address.rsplit_once(':').with_context(|| {
+    format!("network-address {address:?} must be host:port or an ADB TLS service name")
+  })?;
   if host.is_empty() {
     bail!("network-address {address:?} must have a non-empty host");
   }
@@ -208,6 +250,49 @@ power-on-on-connect = true
     };
 
     assert!(config.validate().is_ok());
+  }
+
+  #[test]
+  fn wireless_debugging_uses_the_connect_service_not_the_pairing_service() {
+    let name = "adb-serial-random._adb-tls-connect._tcp";
+    let config = Config {
+      network_address: Some(name.to_string()),
+      ..Config::default()
+    };
+    config.validate().unwrap();
+    assert_eq!(config.effective_serial(), Some(name));
+    assert!(validate_network_address("._adb-tls-connect._tcp").is_err());
+    assert!(validate_network_address("adb-serial-random._adb-tls-pairing._tcp").is_err());
+  }
+
+  #[cfg(any(target_os = "linux", target_os = "macos"))]
+  #[test]
+  fn usb_fallback_requires_specific_devices_and_usable_return_bounds() {
+    let mut config: Config = toml::from_str(
+      r#"
+network-address = "adb-serial-random._adb-tls-connect._tcp"
+[usb-aoa]
+vendor-id = 0x04e8
+serial = "serial"
+width = 2184
+height = 1968
+"#,
+    )
+    .unwrap();
+    config.validate().unwrap();
+    assert_eq!(
+      config.effective_serial(),
+      Some("adb-serial-random._adb-tls-connect._tcp")
+    );
+    assert!(config.android_width.is_none());
+    config.scrcpy.serial = Some("other-phone".into());
+    assert!(config.validate().is_err());
+    config.scrcpy.serial = None;
+    config.usb_aoa.as_mut().unwrap().height = 4;
+    assert!(config.validate().is_err());
+    config.usb_aoa.as_mut().unwrap().height = 1968;
+    config.usb_aoa.as_mut().unwrap().serial.clear();
+    assert!(config.validate().is_err());
   }
 
   #[test]

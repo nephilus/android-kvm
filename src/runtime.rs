@@ -6,16 +6,20 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use input_capture::{CaptureEvent, InputCapture, Position};
+use input_event::scancode::Linux;
 use input_event::{
   BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent, PointerEvent,
 };
 use tracing::{debug, info, warn};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::aoa::UsbAoa;
 use crate::config::Config;
 use crate::edge::Edge;
+use crate::hid::{HidControl, HidTransport, MouseButton};
 use crate::scrcpy::shell_words;
 use crate::scrcpy_control::{
-  MouseButton, ScrcpyServerControl, ScrcpyServerOptions, adb_command, ensure_success,
+  ScrcpyServerControl, ScrcpyServerOptions, adb_command, adb_connect, ensure_success,
 };
 
 const ANDROID_CAPTURE_HANDLE: u64 = 1;
@@ -34,7 +38,7 @@ impl Runtime {
   pub fn command_preview(config: &Config) -> String {
     let mut commands = vec![ScrcpyServerControl::command_preview(ScrcpyServerOptions {
       adb: &config.adb_binary,
-      serial: config.scrcpy.serial.as_deref(),
+      serial: config.effective_serial(),
       scrcpy_binary: &config.scrcpy.binary,
       server_path: config.scrcpy_server_path.as_deref(),
       port: config.control_port,
@@ -46,6 +50,12 @@ impl Runtime {
       commands.push(shell_words(words));
     }
 
+    if let Some(usb) = &config.usb_aoa {
+      commands.push(format!(
+        "# fallback: USB AOA keyboard and mouse (vendor {:04x}, serial pinned, {}x{}, no ADB)",
+        usb.vendor_id, usb.width, usb.height
+      ));
+    }
     commands.join("\n")
   }
 
@@ -63,6 +73,16 @@ impl Runtime {
     let mut capture = InputCapture::new(None, Arc::new(Mutex::new(None)))
       .await
       .context("failed to create lan-mouse input capture backend")?;
+    let result = self.watch_edge(&mut capture).await;
+    // libei requires async termination before drop, even on setup errors.
+    let shutdown = capture
+      .terminate()
+      .await
+      .context("failed to terminate input capture");
+    result.and(shutdown)
+  }
+
+  async fn watch_edge(&self, capture: &mut InputCapture) -> Result<()> {
     capture
       .create(
         ANDROID_CAPTURE_HANDLE,
@@ -71,13 +91,23 @@ impl Runtime {
       .await
       .context("failed to create Android edge capture")?;
 
-    info!(edge = ?self.config.android_edge, "watching Android edge");
+    info!(edge = ?self.config.android_edge, usb_aoa = self.config.usb_aoa.is_some(), "watching Android edge");
 
-    self
-      .run_capture_loop(&mut capture, || {
-        std::future::ready(self.start_android_focus())
-      })
-      .await
+    let run = self.run_capture_loop(capture, || self.start_android_focus());
+    // AOA devices outlive the USB handle. Drop the session on service stop,
+    // even when the user stops the daemon while Android has focus.
+    #[cfg(unix)]
+    {
+      use tokio::signal::unix::{SignalKind, signal};
+      let mut terminate = signal(SignalKind::terminate())?;
+      tokio::select! {
+        result = run => result,
+        _ = terminate.recv() => Ok(()),
+        result = tokio::signal::ctrl_c() => result.context("failed to listen for Ctrl+C"),
+      }
+    }
+    #[cfg(not(unix))]
+    run.await
   }
 
   async fn run_capture_loop<C, S, Start, StartFuture, CaptureError>(
@@ -97,13 +127,24 @@ impl Runtime {
     } else {
       None
     };
-    let mut active = None;
+    let mut active: Option<S> = None;
     let mut pending_activation = None;
+    let mut activation_deadline = tokio::time::Instant::now();
     let mut idle_notice_logged = false;
     let mut idle = tokio::time::interval(Duration::from_secs(5));
 
     loop {
       tokio::select! {
+        // A device removal takes precedence over any queued input.
+        biased;
+        _ = async {
+          if let Some(session) = active.as_mut() {
+            session.disconnected().await;
+          }
+        }, if active.is_some() => {
+          info!("Android disconnected; returning to host");
+          self.release_to_host(&mut active, capture).await?;
+        }
         event = capture.next() => {
           let Some(event) = event else {
             break;
@@ -113,9 +154,25 @@ impl Runtime {
             continue;
           }
 
+          if let CaptureEvent::Input(input) = event && let Some(session) = active.as_mut() {
+            let release = match input {
+              Event::Pointer(pointer) => self.handle_pointer_event(session, pointer),
+              Event::Keyboard(KeyboardEvent::Key { state: 1, .. }) if capture.release_requested() => Ok(true),
+              Event::Keyboard(key) => self.handle_keyboard_event(session, key).map(|()| false),
+            };
+            if release.unwrap_or_else(|error| {
+              warn!(error = %format!("{error:#}"), "Android input lost; returning to host");
+              true
+            }) {
+              self.release_to_host(&mut active, capture).await?;
+            }
+            continue;
+          }
+
           match event {
             CaptureEvent::Begin if active.is_none() && pending_activation.is_none() => {
               idle_notice_logged = false;
+              activation_deadline = tokio::time::Instant::now() + Duration::from_millis(750);
               pending_activation = Some(SwipeActivation::new(
                 self.config.android_edge,
                 self.config.activation_pixels,
@@ -127,27 +184,29 @@ impl Runtime {
               );
             }
             CaptureEvent::Input(Event::Pointer(pointer_event)) => {
-              if let Some(session) = active.as_mut() {
-                if self.handle_pointer_event(session, pointer_event)? {
-                  self.release_to_host(&mut active, capture).await?;
-                }
-              } else if let Some(activation) = pending_activation.as_mut() {
+              if let Some(activation) = pending_activation.as_mut() {
                 match activation.update(pointer_event) {
                   SwipeActivationDecision::Activate => {
+                    let entry = activation.entry_motion(pointer_event);
                     pending_activation = None;
-                    active = Some(start_android_focus().await?);
-                    self.log_focus_change(FocusTarget::Android);
-                    // Home Android's cursor to the host-adjacent edge before
-                    // forwarding motion, so relative deltas start from a known
-                    // position instead of wherever the new UHID device landed.
-                    if let Some(session) = active.as_mut() {
-                      let (home_dx, home_dy) = session.pointer_mut().home();
-                      session.move_mouse(home_dx, home_dy)?;
-                    }
-                    if let Some(session) = active.as_mut()
-                      && self.handle_pointer_event(session, pointer_event)?
-                    {
-                      self.release_to_host(&mut active, capture).await?;
+                    let start = async {
+                      let mut session = start_android_focus().await?;
+                      let (dx, dy) = session.pointer_mut().home();
+                      session.move_mouse(dx, dy)?;
+                      // Let Android's velocity tracker forget the homing burst.
+                      tokio::time::sleep(Duration::from_millis(75)).await;
+                      self.handle_pointer_event(&mut session, entry)?;
+                      Ok::<_, anyhow::Error>(session)
+                    };
+                    match start.await {
+                      Ok(session) => {
+                        active = Some(session);
+                        self.log_focus_change(FocusTarget::Android);
+                      }
+                      Err(error) => {
+                        capture.release_capture().await?;
+                        warn!(error = %format!("{error:#}"), "could not switch to Android; staying on host");
+                      }
                     }
                   }
                   SwipeActivationDecision::Release => {
@@ -160,12 +219,17 @@ impl Runtime {
               }
             }
             CaptureEvent::Input(Event::Keyboard(keyboard_event)) => {
-              if let Some(session) = active.as_mut() {
-                self.handle_keyboard_event(session, keyboard_event)?;
+              let pressed = matches!(keyboard_event, KeyboardEvent::Key { state: 1, .. });
+              if pressed && pending_activation.take().is_some() {
+                capture.release_capture().await?;
               }
             }
             CaptureEvent::Begin => {}
           }
+        }
+        _ = tokio::time::sleep_until(activation_deadline), if pending_activation.is_some() => {
+          pending_activation = None;
+          capture.release_capture().await?;
         }
         _ = idle.tick(), if active.is_none()
           && pending_activation.is_none()
@@ -184,18 +248,55 @@ impl Runtime {
     Ok(())
   }
 
-  fn start_android_focus(&self) -> Result<ActiveSession> {
+  async fn start_android_focus(&self) -> Result<ActiveSession> {
+    let primary = self.start_adb_focus().await;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(usb) = &self.config.usb_aoa {
+      return with_usb_fallback(primary, || {
+        let control = UsbAoa::open(usb)?;
+        let bounds = VirtualAndroidBounds {
+          width: usb.width,
+          height: usb.height,
+        };
+        Ok(ActiveSession {
+          control: HidControl::new(Transport::UsbAoa(control)),
+          pointer: VirtualAndroidPointer::new(
+            self.config.android_edge,
+            bounds,
+            self.config.release_pixels,
+          ),
+          audio: None,
+          stay_awake: None,
+        })
+      });
+    }
+    primary
+  }
+
+  async fn start_adb_focus(&self) -> Result<ActiveSession> {
+    if let Some(address) = self.config.network_address.as_deref() {
+      let connect = adb_connect(&self.config.adb_binary, address);
+      if self.config.usb_aoa.is_some() {
+        // Don't hold the desktop captive for a DNS/TCP timeout on a hotspot.
+        tokio::time::timeout(Duration::from_secs(1), connect)
+          .await
+          .context("wireless ADB connection timed out")??;
+      } else {
+        connect.await?;
+      }
+    }
+    let serial = self.config.effective_serial();
     let stay_awake = if self.config.keep_awake_while_connected {
       Some(StayAwakeGuard::enable(Box::new(AdbDeviceSettings::new(
         &self.config.adb_binary,
-        self.config.scrcpy.serial.as_deref(),
+        serial,
       )))?)
     } else {
       None
     };
     let control = ScrcpyServerControl::start(ScrcpyServerOptions {
       adb: &self.config.adb_binary,
-      serial: self.config.scrcpy.serial.as_deref(),
+      serial,
       scrcpy_binary: &self.config.scrcpy.binary,
       server_path: self.config.scrcpy_server_path.as_deref(),
       port: self.config.control_port,
@@ -207,12 +308,13 @@ impl Runtime {
       self.start_audio()?.map(AudioSession::new)
     };
 
+    info!("using scrcpy over ADB");
     Ok(ActiveSession {
       audio,
-      control,
+      control: HidControl::new(Transport::Scrcpy(control)),
       pointer: VirtualAndroidPointer::new(
         self.config.android_edge,
-        self.android_bounds()?,
+        self.android_geometry()?,
         self.config.release_pixels,
       ),
       stay_awake,
@@ -229,9 +331,10 @@ impl Runtime {
     S: FocusSession,
     CaptureError: std::error::Error + Send + Sync + 'static,
   {
-    let stop_result = self.stop_android_focus(active);
     capture.release_capture().await?;
-    stop_result?;
+    if let Some(session) = active.take() {
+      session.stop()?;
+    }
     self.log_focus_change(FocusTarget::Host);
     Ok(())
   }
@@ -251,14 +354,6 @@ impl Runtime {
       .with_context(|| format!("failed to start audio with {binary}"))
   }
 
-  fn stop_android_focus<S: FocusSession>(&self, active: &mut Option<S>) -> Result<()> {
-    let Some(mut session) = active.take() else {
-      return Ok(());
-    };
-
-    session.stop()
-  }
-
   fn log_focus_change(&self, focus: FocusTarget) {
     info!(focus = focus.as_str(), "focus changed");
   }
@@ -270,9 +365,15 @@ impl Runtime {
   ) -> Result<bool> {
     match pointer_event {
       PointerEvent::Motion { dx, dy, .. } => {
-        let dx = (dx as f32 * self.config.pointer_scale).round() as i32;
-        let dy = (dy as f32 * self.config.pointer_scale).round() as i32;
-        if session.pointer_mut().update(dx, dy) {
+        // Android already orients a relative mouse to the active screen. Its
+        // acceleration affects edge tracking, not the deltas sent to HID.
+        let pointer = session.pointer_mut();
+        let (dx, dy) = pointer.motion(dx, dy, self.config.pointer_scale);
+        let gain = self.config.android_pointer_gain;
+        if pointer.update(
+          (dx as f32 * gain).round() as i32,
+          (dy as f32 * gain).round() as i32,
+        ) {
           return Ok(true);
         }
         session.move_mouse(dx, dy)?;
@@ -283,20 +384,13 @@ impl Runtime {
         }
       }
       PointerEvent::Axis { axis, value, .. } => {
-        let amount = value.round() as i32;
-        match axis {
-          0 => session.scroll_mouse(0, amount)?,
-          1 => session.scroll_mouse(amount, 0)?,
-          _ => {}
-        }
+        // One Wayland wheel notch is typically 15 continuous scroll units.
+        let (h, v) = session.pointer_mut().scroll(axis, value * (120.0 / 15.0));
+        session.scroll_mouse(h, v)?;
       }
       PointerEvent::AxisDiscrete120 { axis, value } => {
-        let amount = value / 120;
-        match axis {
-          0 => session.scroll_mouse(0, amount)?,
-          1 => session.scroll_mouse(amount, 0)?,
-          _ => {}
-        }
+        let (h, v) = session.pointer_mut().scroll(axis, f64::from(value));
+        session.scroll_mouse(h, v)?;
       }
     }
 
@@ -315,30 +409,20 @@ impl Runtime {
     Ok(())
   }
 
-  fn android_bounds(&self) -> Result<VirtualAndroidBounds> {
+  fn android_geometry(&self) -> Result<VirtualAndroidBounds> {
     let bounds = if let (Some(width), Some(height)) =
       (self.config.android_width, self.config.android_height)
     {
       VirtualAndroidBounds { width, height }
     } else {
-      match discover_android_bounds(
-        &self.config.adb_binary,
-        self.config.scrcpy.serial.as_deref(),
-      ) {
-        Ok(bounds) => bounds,
-        Err(error) => {
-          warn!(
-            error = %error,
-            width = DEFAULT_ANDROID_WIDTH,
-            height = DEFAULT_ANDROID_HEIGHT,
-            "failed to discover Android display size; using fallback virtual bounds",
-          );
+      discover_android_geometry(&self.config.adb_binary, self.config.effective_serial())
+        .unwrap_or_else(|error| {
+          warn!(%error, "could not discover Android display size; using fallback bounds");
           VirtualAndroidBounds {
             width: DEFAULT_ANDROID_WIDTH,
             height: DEFAULT_ANDROID_HEIGHT,
           }
-        }
-      }
+        })
     };
 
     let release_pixels = i32::try_from(self.config.release_pixels)
@@ -346,18 +430,33 @@ impl Runtime {
     if release_pixels >= bounds.width || release_pixels >= bounds.height {
       bail!("release-pixels must be smaller than the Android display dimensions");
     }
-
     Ok(bounds)
   }
+}
+
+// Choose anew at each swipe, never reroute a stream of held keys mid-session.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn with_usb_fallback<T>(primary: Result<T>, open_usb: impl FnOnce() -> Result<T>) -> Result<T> {
+  let Err(error) = primary else {
+    return primary;
+  };
+  let usb = open_usb().with_context(|| format!("ADB failed ({error:#}); USB AOA unavailable"))?;
+  info!(reason = %format!("{error:#}"), "using USB AOA keyboard and mouse");
+  Ok(usb)
 }
 
 trait CaptureRuntime<E>:
   futures_util::Stream<Item = std::result::Result<(u64, CaptureEvent), E>>
 {
+  fn release_requested(&self) -> bool;
   fn release_capture(&mut self) -> impl Future<Output = Result<()>> + '_;
 }
 
 impl CaptureRuntime<input_capture::CaptureError> for InputCapture {
+  fn release_requested(&self) -> bool {
+    self.keys_pressed(&[Linux::KeyLeftCtrl, Linux::KeyLeftAlt, Linux::KeyEsc])
+  }
+
   async fn release_capture(&mut self) -> Result<()> {
     self.release().await.context("failed to release capture")
   }
@@ -374,7 +473,11 @@ trait FocusSession {
 
   fn set_key(&mut self, linux_key: u32, pressed: bool) -> Result<()>;
 
-  fn stop(&mut self) -> Result<()>;
+  async fn disconnected(&mut self) {
+    std::future::pending().await
+  }
+
+  fn stop(self) -> Result<()>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -392,22 +495,27 @@ impl FocusTarget {
   }
 }
 
-struct ActiveSession {
-  audio: Option<AudioSession>,
-  control: ScrcpyServerControl,
-  pointer: VirtualAndroidPointer,
-  stay_awake: Option<StayAwakeGuard>,
+enum Transport {
+  Scrcpy(ScrcpyServerControl),
+  #[cfg(any(target_os = "linux", target_os = "macos"))]
+  UsbAoa(UsbAoa),
 }
 
-impl ActiveSession {
-  fn stop(&mut self) -> Result<()> {
-    self.audio.take();
-    self.control.stop()?;
-    if let Some(stay_awake) = self.stay_awake.as_mut() {
-      stay_awake.restore()?;
+impl HidTransport for Transport {
+  fn send_report(&mut self, id: u16, data: &[u8]) -> Result<()> {
+    match self {
+      Self::Scrcpy(server) => server.send_report(id, data),
+      #[cfg(any(target_os = "linux", target_os = "macos"))]
+      Self::UsbAoa(usb) => usb.send_report(id, data),
     }
-    Ok(())
   }
+}
+
+struct ActiveSession {
+  audio: Option<AudioSession>,
+  control: HidControl<Transport>,
+  pointer: VirtualAndroidPointer,
+  stay_awake: Option<StayAwakeGuard>,
 }
 
 trait DeviceSettings {
@@ -536,14 +644,21 @@ impl FocusSession for ActiveSession {
     self.control.set_key(linux_key, pressed)
   }
 
-  fn stop(&mut self) -> Result<()> {
-    ActiveSession::stop(self)
+  async fn disconnected(&mut self) {
+    match &mut self.control.transport {
+      Transport::Scrcpy(_) => std::future::pending().await,
+      #[cfg(any(target_os = "linux", target_os = "macos"))]
+      Transport::UsbAoa(usb) => usb.disconnected().await,
+    }
   }
-}
 
-impl Drop for ActiveSession {
-  fn drop(&mut self) {
-    let _ = self.stop();
+  fn stop(self) -> Result<()> {
+    drop(self.audio);
+    drop(self.control);
+    if let Some(mut stay_awake) = self.stay_awake {
+      stay_awake.restore()?;
+    }
+    Ok(())
   }
 }
 
@@ -580,7 +695,6 @@ struct SwipeActivation {
   edge: Edge,
   threshold: i32,
   outward_pixels: i32,
-  inward_pixels: i32,
 }
 
 impl SwipeActivation {
@@ -589,31 +703,39 @@ impl SwipeActivation {
       edge,
       threshold: (activation_pixels as i32).max(1),
       outward_pixels: 0,
-      inward_pixels: 0,
     }
   }
 
   fn update(&mut self, pointer_event: PointerEvent) -> SwipeActivationDecision {
     let PointerEvent::Motion { dx, dy, .. } = pointer_event else {
-      return SwipeActivationDecision::Wait;
+      return SwipeActivationDecision::Release;
     };
 
     let motion = outward_motion(self.edge, dx, dy);
-    if motion > 0 {
-      self.outward_pixels += motion;
-      self.inward_pixels = 0;
-    } else if motion < 0 {
-      self.inward_pixels += -motion;
-      self.outward_pixels = 0;
+    if motion < 0 {
+      return SwipeActivationDecision::Release;
     }
-
+    self.outward_pixels += motion;
     if self.outward_pixels >= self.threshold {
       SwipeActivationDecision::Activate
-    } else if self.inward_pixels >= self.threshold {
-      SwipeActivationDecision::Release
     } else {
       SwipeActivationDecision::Wait
     }
+  }
+
+  // Forward the full swipe, not just the final (possibly sub-threshold)
+  // event, so an immediate reversal can cross the release edge.
+  fn entry_motion(&self, mut event: PointerEvent) -> PointerEvent {
+    if let PointerEvent::Motion { dx, dy, .. } = &mut event {
+      let distance = f64::from(self.outward_pixels);
+      match self.edge {
+        Edge::Right => *dx = distance,
+        Edge::Left => *dx = -distance,
+        Edge::Bottom => *dy = distance,
+        Edge::Top => *dy = -distance,
+      }
+    }
+    event
   }
 }
 
@@ -634,9 +756,9 @@ fn audio_command_parts(config: &Config) -> Option<(String, Vec<String>)> {
   }
 
   let mut args = Vec::new();
-  if let Some(serial) = &config.scrcpy.serial {
+  if let Some(serial) = config.effective_serial() {
     args.push("--serial".to_string());
-    args.push(serial.clone());
+    args.push(serial.to_string());
   }
   args.extend([
     "--no-video".to_string(),
@@ -658,13 +780,15 @@ struct VirtualAndroidBounds {
 const DEFAULT_ANDROID_WIDTH: i32 = 1080;
 const DEFAULT_ANDROID_HEIGHT: i32 = 2400;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 struct VirtualAndroidPointer {
   edge: Edge,
   bounds: VirtualAndroidBounds,
   release_pixels: i32,
   x: i32,
   y: i32,
+  motion_remainder: [f64; 2],
+  scroll_remainder: [f64; 2],
   release_armed: bool,
 }
 
@@ -679,8 +803,30 @@ impl VirtualAndroidPointer {
       release_pixels,
       x,
       y,
+      motion_remainder: [0.0; 2],
+      scroll_remainder: [0.0; 2],
       release_armed: false,
     }
+  }
+
+  fn motion(&mut self, dx: f64, dy: f64, scale: f32) -> (i32, i32) {
+    let x = self.motion_remainder[0] + dx * f64::from(scale);
+    let y = self.motion_remainder[1] + dy * f64::from(scale);
+    let dx = x.round_ties_even();
+    let dy = y.round_ties_even();
+    self.motion_remainder = [x - dx, y - dy];
+    (dx as i32, dy as i32)
+  }
+
+  fn scroll(&mut self, axis: u8, delta120: f64) -> (i32, i32) {
+    let Some(remainder) = self.scroll_remainder.get_mut(usize::from(axis)) else {
+      return (0, 0);
+    };
+    *remainder += delta120;
+    let ticks = (*remainder / 120.0) as i32;
+    *remainder -= f64::from(ticks) * 120.0;
+    // Wayland positive Y scrolls down, HID positive wheel scrolls up.
+    if axis == 0 { (0, -ticks) } else { (ticks, 0) }
   }
 
   fn update(&mut self, dx: i32, dy: i32) -> bool {
@@ -713,9 +859,9 @@ impl VirtualAndroidPointer {
   }
 
   /// Park the entry axis on the host-adjacent edge and return the relative
-  /// delta that homes Android's real (relative UHID) cursor there.
+  /// delta that homes Android's real (relative HID) cursor there.
   ///
-  /// A freshly created UHID mouse device starts at an Android-chosen position
+  /// A freshly created HID mouse device starts at an Android-chosen position
   /// we can't observe, so forwarding relative motion from there overshoots.
   /// Android clamps the pointer to the display, so an oversized delta lands it
   /// exactly on the edge regardless of its start — a known origin motion can
@@ -743,33 +889,53 @@ impl VirtualAndroidPointer {
   }
 }
 
-fn discover_android_bounds(adb: &str, serial: Option<&str>) -> Result<VirtualAndroidBounds> {
-  let mut command = Command::new(adb);
-  if let Some(serial) = serial {
-    command.args(["-s", serial]);
+fn discover_android_geometry(adb: &str, serial: Option<&str>) -> Result<VirtualAndroidBounds> {
+  let output = adb_command(adb, serial)
+    .args(["shell", "dumpsys", "window", "displays"])
+    .output()
+    .with_context(|| format!("failed to execute {adb} shell dumpsys window displays"))?;
+  if output.status.success()
+    && let Some(bounds) = parse_window_display_geometry(&String::from_utf8_lossy(&output.stdout))
+  {
+    return Ok(bounds);
   }
-  let output = command
+
+  let output = adb_command(adb, serial)
     .args(["shell", "wm", "size"])
     .output()
     .with_context(|| format!("failed to execute {adb} shell wm size"))?;
-  if !output.status.success() {
-    bail!("adb shell wm size exited with {}", output.status);
+  ensure_success(output.status, "adb shell wm size")?;
+  parse_wm_size(&String::from_utf8_lossy(&output.stdout))
+    .context("failed to parse adb shell wm size output")
+}
+
+fn parse_window_display_geometry(output: &str) -> Option<VirtualAndroidBounds> {
+  let mut primary = false;
+  for line in output.lines().map(str::trim) {
+    if let Some(rest) = line.strip_prefix("Display:") {
+      primary = rest.split_whitespace().next() == Some("mDisplayId=0");
+    } else if primary
+      && let Some(size) = line.split_whitespace().find_map(|s| s.strip_prefix("cur="))
+    {
+      return parse_size(size);
+    }
   }
-  let stdout =
-    String::from_utf8(output.stdout).context("adb shell wm size output was not UTF-8")?;
-  parse_wm_size(&stdout).context("failed to parse adb shell wm size output")
+  None
 }
 
 fn parse_wm_size(output: &str) -> Option<VirtualAndroidBounds> {
-  output.lines().find_map(|line| {
-    let size = line.strip_prefix("Physical size: ")?;
-    let (width, height) = size.split_once('x')?;
-    let bounds = VirtualAndroidBounds {
-      width: width.parse().ok()?,
-      height: height.parse().ok()?,
-    };
-    (bounds.width > 0 && bounds.height > 0).then_some(bounds)
-  })
+  output
+    .lines()
+    .find_map(|line| parse_size(line.strip_prefix("Physical size: ")?))
+}
+
+fn parse_size(size: &str) -> Option<VirtualAndroidBounds> {
+  let (width, height) = size.split_once('x')?;
+  let bounds = VirtualAndroidBounds {
+    width: width.parse().ok()?,
+    height: height.parse().ok()?,
+  };
+  (bounds.width > 0 && bounds.height > 0).then_some(bounds)
 }
 
 fn entry_position(edge: Edge, bounds: VirtualAndroidBounds, release_pixels: i32) -> (i32, i32) {
@@ -887,7 +1053,7 @@ mod tests {
 
     let preview = Runtime::command_preview(&config);
 
-    assert!(preview.contains("adb-test -s device-1 push '<scrcpy-server-from-scrcpy>'"));
+    assert!(preview.contains("adb-test -s device-1 push --sync '<scrcpy-server-from-scrcpy>'"));
     assert!(preview.contains("adb-test -s device-1 reverse 'localabstract:scrcpy_<random-scid>'"));
     assert!(preview.contains("adb-test -s device-1 shell CLASSPATH=/data/local/tmp/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server"));
     assert!(preview.contains("video=false audio=false control=true"));
@@ -897,6 +1063,77 @@ mod tests {
     ));
     assert!(!preview.contains("--keyboard=uhid"));
     assert!(!preview.contains("--mouse=uhid"));
+  }
+
+  #[test]
+  fn dry_run_preview_uses_network_address_for_adb_and_audio() {
+    let config = Config {
+      adb_binary: "adb-test".to_string(),
+      network_address: Some("phone.local:5555".to_string()),
+      scrcpy: crate::scrcpy::ScrcpyConfig {
+        binary: "scrcpy-test".to_string(),
+        audio_buffer_ms: 250,
+        ..crate::scrcpy::ScrcpyConfig::default()
+      },
+      ..Config::default()
+    };
+
+    let preview = Runtime::command_preview(&config);
+
+    assert!(preview.contains("adb-test -s phone.local:5555 push"));
+    assert!(preview.contains(
+      "scrcpy-test --serial phone.local:5555 --no-video --no-window --no-control --audio-buffer=250"
+    ));
+  }
+
+  #[test]
+  fn parses_active_display_geometry_from_window_displays() {
+    let output = "\
+WINDOW MANAGER DISPLAY CONTENTS
+  Display: mDisplayId=1 (organized)
+    init=1080x2520 420dpi  base=1080x2520 360dpi cur=2520x1080 app=2520x1080
+  Display: mDisplayId=0 (organized)
+    init=1968x2184 420dpi  base=1968x2184 360dpi cur=2184x1968 app=2184x1968
+    overrideConfig={winConfig={ mRotation=ROTATION_270 }}
+  DisplayRotation
+    mRotation=3 mDeferredRotationPauseCount=0
+";
+
+    assert_eq!(
+      parse_window_display_geometry(output),
+      Some(VirtualAndroidBounds {
+        width: 2184,
+        height: 1968,
+      })
+    );
+  }
+
+  #[test]
+  fn parses_portrait_display_geometry() {
+    let output = "\
+  Display: mDisplayId=0 (organized)
+    init=1968x2184 420dpi base=1968x2184 360dpi cur=1968x2184 app=1968x2184
+  DisplayRotation
+    mRotation=0 mDeferredRotationPauseCount=0
+";
+
+    assert_eq!(
+      parse_window_display_geometry(output),
+      Some(VirtualAndroidBounds {
+        width: 1968,
+        height: 2184,
+      })
+    );
+  }
+
+  #[test]
+  fn rejects_window_displays_without_an_active_cur_size() {
+    let output = "\
+  Display: mDisplayId=1 (organized)
+    init=1080x2520 420dpi cur=2520x1080
+";
+
+    assert_eq!(parse_window_display_geometry(output), None);
   }
 
   #[test]
@@ -1105,6 +1342,28 @@ mod tests {
   }
 
   #[test]
+  fn trackpad_accumulates_fractional_movement_and_scroll_per_axis() {
+    let mut pointer = VirtualAndroidPointer::new(
+      Edge::Right,
+      VirtualAndroidBounds {
+        width: 100,
+        height: 200,
+      },
+      4,
+    );
+    assert_eq!(pointer.motion(0.5, 0.0, 1.0), (0, 0));
+    assert_eq!(pointer.motion(0.0, 1.0, 1.0), (0, 1));
+    assert_eq!(pointer.motion(0.5, 0.0, 1.0), (1, 0));
+    assert_eq!(pointer.motion(0.4, -0.2, 1.0), (0, 0));
+    assert_eq!(pointer.motion(0.4, -0.4, 1.0), (1, -1));
+    assert_eq!(pointer.scroll(0, 45.0), (0, 0));
+    assert_eq!(pointer.scroll(1, -60.0), (0, 0));
+    assert_eq!(pointer.scroll(0, 75.0), (0, -1));
+    assert_eq!(pointer.scroll(1, -60.0), (-1, 0));
+    assert_eq!(pointer.scroll(0, -240.0), (0, 2));
+  }
+
+  #[test]
   fn releases_from_android_right_edge_after_crossing_back_left() {
     let config = Config {
       android_edge: Edge::Right,
@@ -1234,6 +1493,116 @@ mod tests {
     assert_eq!(parse_wm_size("Physical size: 0x2400\n"), None);
   }
 
+  #[cfg(any(target_os = "linux", target_os = "macos"))]
+  #[test]
+  fn wireless_wins_again_on_the_first_swipe_after_reconnection() {
+    let mut usb_starts = 0;
+    for (wireless, expected) in [(true, "adb"), (false, "usb"), (true, "adb")] {
+      let primary = wireless.then_some("adb").context("offline");
+      let chosen = with_usb_fallback(primary, || {
+        usb_starts += 1;
+        Ok("usb")
+      })
+      .unwrap();
+      assert_eq!(chosen, expected);
+    }
+    assert_eq!(usb_starts, 1);
+    let error =
+      with_usb_fallback::<()>(Err(anyhow::anyhow!("offline")), || bail!("unplugged")).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("offline") && message.contains("unplugged"));
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn input_loss_during_homing_active_use_or_idle_releases_host_and_allows_reentry() {
+    let runtime = Runtime::new(Config {
+      audio_always_on: false,
+      activation_pixels: 1,
+      ..Config::default()
+    });
+    let releases = Rc::new(Cell::new(0));
+    let stops = Rc::new(Cell::new(0));
+    let motion = |dx| {
+      CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
+        time: 0,
+        dx,
+        dy: 0.0,
+      }))
+    };
+    let mut capture = FakeCapture {
+      events: [
+        CaptureEvent::Begin,
+        motion(10.0),
+        CaptureEvent::Begin,
+        motion(10.0),
+        motion(2.0),
+        CaptureEvent::Begin,
+        motion(10.0),
+        CaptureEvent::Begin,
+        motion(10.0),
+        motion(-20.0),
+      ]
+      .map(|event| Ok((ANDROID_CAPTURE_HANDLE, event)))
+      .into(),
+      releases: Rc::clone(&releases),
+    };
+    let mut faults = [
+      InputFault::Move(1),
+      InputFault::Move(3),
+      InputFault::Unplug,
+      InputFault::None,
+    ]
+    .into_iter();
+    runtime
+      .run_capture_loop(&mut capture, || {
+        std::future::ready(Ok(FakeSession {
+          pointer: VirtualAndroidPointer::new(
+            Edge::Right,
+            VirtualAndroidBounds {
+              width: 100,
+              height: 200,
+            },
+            4,
+          ),
+          stops: Rc::clone(&stops),
+          moves: Rc::new(RefCell::new(Vec::new())),
+          fault: faults.next().unwrap(),
+          fail_stop: false,
+        }))
+      })
+      .await
+      .unwrap();
+    assert_eq!(releases.get(), 4);
+    assert_eq!(stops.get(), 3); // The first session never finished homing.
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn offline_phone_releases_capture_and_allows_another_swipe() {
+    let runtime = Runtime::new(Config {
+      audio_always_on: false,
+      ..Config::default()
+    });
+    let releases = Rc::new(Cell::new(0));
+    let swipe = CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
+      time: 0,
+      dx: 30.0,
+      dy: 0.0,
+    }));
+    let mut capture = FakeCapture {
+      events: [CaptureEvent::Begin, swipe, CaptureEvent::Begin, swipe]
+        .map(|event| Ok((ANDROID_CAPTURE_HANDLE, event)))
+        .into(),
+      releases: Rc::clone(&releases),
+    };
+    runtime
+      .run_capture_loop(&mut capture, || {
+        std::future::ready(Err::<FakeSession, _>(anyhow::anyhow!("phone offline")))
+      })
+      .await
+      .unwrap();
+    assert_eq!(releases.get(), 2);
+  }
+
   #[tokio::test(flavor = "current_thread")]
   async fn runtime_releases_capture_when_android_focus_returns_to_host() {
     let mut config = Config {
@@ -1287,6 +1656,7 @@ mod tests {
           ),
           stops: Rc::clone(&stops),
           moves: Rc::clone(&moves),
+          fault: InputFault::None,
           fail_stop: false,
         }))
       })
@@ -1354,6 +1724,7 @@ mod tests {
           ),
           stops: Rc::clone(&stops),
           moves: Rc::clone(&moves),
+          fault: InputFault::None,
           fail_stop: true,
         }))
       })
@@ -1380,6 +1751,10 @@ mod tests {
   }
 
   impl CaptureRuntime<io::Error> for FakeCapture {
+    fn release_requested(&self) -> bool {
+      false
+    }
+
     async fn release_capture(&mut self) -> Result<()> {
       self.releases.set(self.releases.get() + 1);
       Ok(())
@@ -1440,10 +1815,17 @@ mod tests {
     }
   }
 
+  enum InputFault {
+    None,
+    Move(usize),
+    Unplug,
+  }
+
   struct FakeSession {
     pointer: VirtualAndroidPointer,
     stops: Rc<Cell<usize>>,
     moves: Rc<RefCell<Vec<(i32, i32)>>>,
+    fault: InputFault,
     fail_stop: bool,
   }
 
@@ -1453,8 +1835,18 @@ mod tests {
     }
 
     fn move_mouse(&mut self, dx: i32, dy: i32) -> Result<()> {
-      self.moves.borrow_mut().push((dx, dy));
+      let mut moves = self.moves.borrow_mut();
+      moves.push((dx, dy));
+      if matches!(self.fault, InputFault::Move(n) if n == moves.len()) {
+        bail!("USB transfer failed");
+      }
       Ok(())
+    }
+
+    async fn disconnected(&mut self) {
+      if !matches!(self.fault, InputFault::Unplug) {
+        std::future::pending().await
+      }
     }
 
     fn set_mouse_button(&mut self, _button: MouseButton, _pressed: bool) -> Result<()> {
@@ -1469,7 +1861,7 @@ mod tests {
       Ok(())
     }
 
-    fn stop(&mut self) -> Result<()> {
+    fn stop(self) -> Result<()> {
       self.stops.set(self.stops.get() + 1);
       if self.fail_stop {
         bail!("focus cleanup failed");

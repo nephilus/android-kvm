@@ -1,5 +1,8 @@
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod aoa;
 mod config;
 mod edge;
+mod hid;
 mod runtime;
 mod scrcpy;
 mod scrcpy_control;
@@ -41,7 +44,12 @@ enum Command {
   /// Print the resolved configuration.
   PrintConfig,
   /// Validate dependencies and configuration.
-  Check,
+  Check {
+    /// Briefly register and release both USB HID devices without ADB or host capture.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[arg(long)]
+    usb_aoa: bool,
+  },
 }
 
 fn main() -> Result<()> {
@@ -69,7 +77,17 @@ fn main() -> Result<()> {
       println!("{}", toml::to_string_pretty(&config)?);
       Ok(())
     }
-    Command::Check => {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Command::Check { usb_aoa: true } => {
+      let usb = config
+        .usb_aoa
+        .as_ref()
+        .context("configure [usb-aoa] first")?;
+      drop(aoa::UsbAoa::open(usb)?);
+      info!("USB AOA keyboard and mouse accepted neutral reports");
+      Ok(())
+    }
+    Command::Check { .. } => {
       ScrcpyBackend::new(config.scrcpy).check()?;
       info!("dependency check passed");
       Ok(())
