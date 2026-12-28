@@ -29,13 +29,13 @@ const STAY_AWAKE_WHILE_USB_CONNECTED: &str = "2";
 #[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
 enum Mode {
   Usb,
-  Auto,
+  Wired,
   Wireless,
 }
 
 #[derive(Debug, Default, clap::Args)]
 pub struct DaemonOptions {
-  /// Default: USB only with [usb-aoa], otherwise the configured ADB backend.
+  /// usb: USB AOA (default with [usb-aoa]); wired: USB ADB; wireless: Wi-Fi ADB.
   #[arg(long, value_enum, env = "ANDROID_KVM_MODE")]
   mode: Option<Mode>,
   /// Publish the selected mode and active transport for a local status bar.
@@ -52,19 +52,44 @@ impl Runtime {
   pub fn new(mut config: Config, mut options: DaemonOptions) -> Result<Self> {
     if options.mode.is_none() && config.usb_aoa.is_some() {
       options.mode = Some(Mode::Usb);
+    } else if options.mode.is_none() && config.wired_serial.is_some() {
+      bail!("select --mode wired or --mode wireless for an ADB-only phone");
     }
-    if matches!(options.mode, Some(Mode::Usb | Mode::Auto)) && config.usb_aoa.is_none() {
-      bail!("USB and Auto require [usb-aoa]");
-    }
-    if matches!(options.mode, Some(Mode::Wireless | Mode::Auto)) {
-      let address = config
-        .network_address
-        .as_deref()
-        .context("Wireless and Auto require network-address")?;
-      if config.effective_serial() != Some(address) {
-        bail!("scrcpy.serial must not override network-address in wireless modes");
+    match options.mode {
+      Some(Mode::Usb) => {
+        config
+          .usb_aoa
+          .as_ref()
+          .context("USB AOA requires [usb-aoa]")?;
       }
+      Some(Mode::Wired) => {
+        let serial = config
+          .phone_serial()
+          .context("USB ADB requires a pinned USB serial")?;
+        if serial.is_empty()
+          || serial.contains(':')
+          || serial.ends_with("._tcp")
+          || serial.starts_with("emulator-")
+          || serial.contains(char::is_whitespace)
+        {
+          bail!("USB ADB requires a physical device serial, not a network or emulator target");
+        }
+        // All ADB consumers, including audio and display detection, use this serial.
+        config.scrcpy.serial = Some(serial.to_string());
+        config.network_address = None;
+      }
+      Some(Mode::Wireless) => {
+        let address = config
+          .network_address
+          .as_deref()
+          .context("Wireless ADB requires network-address")?;
+        if config.effective_serial() != Some(address) {
+          bail!("scrcpy.serial must not override network-address in wireless mode");
+        }
+      }
+      None => {}
     }
+    config.clipboard &= matches!(options.mode, Some(Mode::Wired | Mode::Wireless));
     // Audio is itself an ADB client. In selectable modes it may run only
     // for the duration of an actual scrcpy session, never for USB AOA.
     if options.mode.is_some() {
@@ -75,27 +100,15 @@ impl Runtime {
 
   pub fn command_preview(&self) -> String {
     let config = &self.config;
-    let mut commands = Vec::new();
-    if let Some(usb) = &config.usb_aoa
-      && self.options.mode != Some(Mode::Wireless)
+    if self.options.mode == Some(Mode::Usb)
+      && let Some(usb) = &config.usb_aoa
     {
-      commands.push(format!(
+      return format!(
         "# USB AOA keyboard and mouse (vendor {:04x}, serial pinned, {}x{})",
         usb.vendor_id, usb.width, usb.height
-      ));
-      if self.options.mode == Some(Mode::Usb) {
-        return commands.join("\n");
-      }
-      commands.push("# Wireless fallback".into());
+      );
     }
-    commands.push(ScrcpyServerControl::command_preview(ScrcpyServerOptions {
-      adb: &config.adb_binary,
-      serial: config.effective_serial(),
-      scrcpy_binary: &config.scrcpy.binary,
-      server_path: config.scrcpy_server_path.as_deref(),
-      port: config.control_port,
-      power_on: config.power_on_on_connect,
-    }));
+    let mut commands = vec![ScrcpyServerControl::command_preview(self.server_options())];
 
     if let Some((binary, args)) = audio_command_parts(config) {
       let words = std::iter::once(binary.as_str()).chain(args.iter().map(String::as_str));
@@ -105,13 +118,25 @@ impl Runtime {
     commands.join("\n")
   }
 
+  fn server_options(&self) -> ScrcpyServerOptions<'_> {
+    ScrcpyServerOptions {
+      adb: &self.config.adb_binary,
+      serial: self.config.effective_serial(),
+      scrcpy_binary: &self.config.scrcpy.binary,
+      server_path: self.config.scrcpy_server_path.as_deref(),
+      port: self.config.control_port,
+      power_on: self.config.power_on_on_connect,
+      clipboard: self.config.clipboard,
+    }
+  }
+
   fn publish_status(&self, active: Option<&str>) {
     let Some(path) = &self.options.status_file else {
       return;
     };
     let mode = match self.options.mode {
       Some(Mode::Usb) => "usb",
-      Some(Mode::Auto) => "auto",
+      Some(Mode::Wired) => "wired",
       Some(Mode::Wireless) => "wireless",
       None => "adb",
     };
@@ -196,20 +221,25 @@ impl Runtime {
     StartFuture: Future<Output = Result<S>>,
     CaptureError: std::error::Error + Send + Sync + 'static,
   {
-    // Let mDNS populate its cache before the first swipe. Discovery is
-    // opt-in; only a swipe that needs ADB issues a connect for this phone.
-    if matches!(self.options.mode, Some(Mode::Auto | Mode::Wireless))
-      && let Some(address) = self.config.network_address.as_deref()
-      && address.ends_with("._adb-tls-connect._tcp")
-    {
-      let result = tokio::process::Command::new(&self.config.adb_binary)
-        .arg("start-server")
-        .kill_on_drop(true)
-        .status()
-        .await;
-      if !matches!(result, Ok(status) if status.success()) {
-        warn!("ADB discovery unavailable; check the ADB installation");
+    // The widget owns a private server. Never restrict a user's shared ADB
+    // server to one device. Only wireless service names need mDNS discovery.
+    let private_usb =
+      self.options.mode == Some(Mode::Wired) && std::env::var_os("ADB_SERVER_SOCKET").is_some();
+    let discover = self.options.mode == Some(Mode::Wireless)
+      && self
+        .config
+        .network_address
+        .as_deref()
+        .is_some_and(|s| s.ends_with("._adb-tls-connect._tcp"));
+    if private_usb || discover {
+      let mut adb = tokio::process::Command::new(&self.config.adb_binary);
+      if private_usb {
+        adb
+          .env("ADB_MDNS", "0")
+          .args(["--one-device", self.config.phone_serial().unwrap()]);
       }
+      let status = adb.arg("start-server").kill_on_drop(true).status().await?;
+      ensure_success(status, "adb start-server")?;
     }
     let _runtime_audio = if self.config.audio_always_on {
       self.start_audio()?.map(AudioSession::new)
@@ -245,7 +275,7 @@ impl Runtime {
             let release = match input {
               Event::Pointer(pointer) => self.handle_pointer_event(session, pointer),
               Event::Keyboard(KeyboardEvent::Key { state: 1, .. }) if capture.release_requested() => Ok(true),
-              Event::Keyboard(key) => self.handle_keyboard_event(session, key).map(|()| false),
+              Event::Keyboard(key) => self.handle_keyboard_event(session, key).await.map(|()| false),
             };
             if release.unwrap_or_else(|error| {
               warn!(error = %format!("{error:#}"), "Android input lost; returning to host");
@@ -326,29 +356,27 @@ impl Runtime {
 
   async fn start_android_focus(&self) -> Result<ActiveSession> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Some(usb) = &self.config.usb_aoa {
-      return select_transport(
-        self.options.mode,
-        || {
-          let control = UsbAoa::open(usb)?;
-          let bounds = VirtualAndroidBounds {
-            width: usb.width,
-            height: usb.height,
-          };
-          Ok(ActiveSession {
-            control: HidControl::new(Transport::UsbAoa(control)),
-            pointer: VirtualAndroidPointer::new(
-              self.config.android_edge,
-              bounds,
-              self.config.release_pixels,
-            ),
-            audio: None,
-            stay_awake: None,
-          })
-        },
-        || self.start_adb_focus(),
-      )
-      .await;
+    if self.options.mode == Some(Mode::Usb) {
+      let usb = self
+        .config
+        .usb_aoa
+        .as_ref()
+        .context("missing USB AOA target")?;
+      let control = UsbAoa::open(usb)?;
+      let bounds = VirtualAndroidBounds {
+        width: usb.width,
+        height: usb.height,
+      };
+      return Ok(ActiveSession {
+        control: HidControl::new(Transport::UsbAoa(control)),
+        pointer: VirtualAndroidPointer::new(
+          self.config.android_edge,
+          bounds,
+          self.config.release_pixels,
+        ),
+        audio: None,
+        stay_awake: None,
+      });
     }
     self.start_adb_focus().await
   }
@@ -366,6 +394,25 @@ impl Runtime {
       }
     }
     let serial = self.config.effective_serial();
+    // A wireless address may have been reassigned to a different paired phone.
+    // Verify before power changes, server upload, input or clipboard access.
+    if let Some(expected) = self.config.phone_serial() {
+      let mut query = tokio::process::Command::from(adb_command(&self.config.adb_binary, serial));
+      let output = tokio::time::timeout(
+        Duration::from_secs(2),
+        query
+          .args(["shell", "getprop", "ro.serialno"])
+          .kill_on_drop(true)
+          .output(),
+      )
+      .await
+      .context("phone identity check timed out")??;
+      if !output.status.success() || output.stdout.trim_ascii() != expected.as_bytes() {
+        bail!(
+          "ADB endpoint did not match the selected phone; check the connection and debugging authorization"
+        );
+      }
+    }
     let stay_awake = if self.config.keep_awake_while_connected {
       Some(StayAwakeGuard::enable(Box::new(AdbDeviceSettings::new(
         &self.config.adb_binary,
@@ -374,14 +421,7 @@ impl Runtime {
     } else {
       None
     };
-    let control = ScrcpyServerControl::start(ScrcpyServerOptions {
-      adb: &self.config.adb_binary,
-      serial,
-      scrcpy_binary: &self.config.scrcpy.binary,
-      server_path: self.config.scrcpy_server_path.as_deref(),
-      port: self.config.control_port,
-      power_on: self.config.power_on_on_connect,
-    })?;
+    let control = ScrcpyServerControl::start(self.server_options())?;
     let audio = if self.config.audio_always_on {
       None
     } else {
@@ -478,13 +518,13 @@ impl Runtime {
     Ok(false)
   }
 
-  fn handle_keyboard_event<S: FocusSession>(
+  async fn handle_keyboard_event<S: FocusSession>(
     &self,
     session: &mut S,
     keyboard_event: KeyboardEvent,
   ) -> Result<()> {
     if let KeyboardEvent::Key { key, state, .. } = keyboard_event {
-      session.set_key(key, state != 0)?;
+      session.set_key(key, state != 0).await?;
     }
 
     Ok(())
@@ -512,24 +552,6 @@ impl Runtime {
       bail!("release-pixels must be smaller than the Android display dimensions");
     }
     Ok(bounds)
-  }
-}
-
-// Choose anew at each swipe, never reroute a stream of held keys mid-session.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn select_transport<T>(
-  mode: Option<Mode>,
-  usb: impl FnOnce() -> Result<T>,
-  wireless: impl AsyncFnOnce() -> Result<T>,
-) -> Result<T> {
-  if mode == Some(Mode::Wireless) {
-    return wireless().await;
-  }
-  match usb() {
-    Err(error) if mode == Some(Mode::Auto) => wireless()
-      .await
-      .with_context(|| format!("USB AOA unavailable ({error:#}); wireless ADB failed")),
-    result => result,
   }
 }
 
@@ -561,7 +583,7 @@ trait FocusSession {
 
   fn scroll_mouse(&mut self, hscroll: i32, vscroll: i32) -> Result<()>;
 
-  fn set_key(&mut self, linux_key: u32, pressed: bool) -> Result<()>;
+  async fn set_key(&mut self, linux_key: u32, pressed: bool) -> Result<()>;
 
   async fn disconnected(&mut self) {
     std::future::pending().await
@@ -738,13 +760,21 @@ impl FocusSession for ActiveSession {
     self.control.scroll_mouse(hscroll, vscroll)
   }
 
-  fn set_key(&mut self, linux_key: u32, pressed: bool) -> Result<()> {
+  async fn set_key(&mut self, linux_key: u32, pressed: bool) -> Result<()> {
+    if pressed
+      && linux_key == Linux::KeyV as u32
+      && self.control.ctrl_only()
+      && let Transport::Scrcpy(server) = &mut self.control.transport
+      && !server.before_paste().await?
+    {
+      return Ok(());
+    }
     self.control.set_key(linux_key, pressed)
   }
 
   async fn disconnected(&mut self) {
     match &mut self.control.transport {
-      Transport::Scrcpy(_) => std::future::pending().await,
+      Transport::Scrcpy(server) => server.disconnected().await,
       #[cfg(any(target_os = "linux", target_os = "macos"))]
       Transport::UsbAoa(usb) => usb.disconnected().await,
     }
@@ -1619,7 +1649,7 @@ WINDOW MANAGER DISPLAY CONTENTS
 
   #[test]
   fn selecting_a_missing_transport_never_uses_an_unpinned_device() {
-    for mode in [Mode::Usb, Mode::Auto, Mode::Wireless] {
+    for mode in [Mode::Usb, Mode::Wired, Mode::Wireless] {
       let options = DaemonOptions {
         mode: Some(mode),
         ..Default::default()
@@ -1628,54 +1658,62 @@ WINDOW MANAGER DISPLAY CONTENTS
     }
   }
 
-  #[cfg(any(target_os = "linux", target_os = "macos"))]
-  #[tokio::test]
-  async fn single_transport_modes_never_try_the_other_backend() {
-    let error = select_transport::<()>(
-      Some(Mode::Usb),
-      || bail!("unplugged"),
-      async || panic!("started ADB"),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.to_string(), "unplugged");
-    let result = select_transport(
-      Some(Mode::Wireless),
-      || panic!("opened USB"),
-      async || Ok("adb"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(result, "adb");
-  }
-
-  #[cfg(any(target_os = "linux", target_os = "macos"))]
-  #[tokio::test]
-  async fn auto_tries_usb_first_on_every_swipe_and_only_falls_back_when_needed() {
-    let mut adb_starts = 0;
-    for (plugged, expected) in [(true, "usb"), (false, "adb"), (true, "usb")] {
-      let result = select_transport(
-        Some(Mode::Auto),
-        || plugged.then_some("usb").context("unplugged"),
-        async || {
-          adb_starts += 1;
-          Ok("adb")
+  #[test]
+  fn wired_and_wireless_pin_every_adb_consumer_to_the_chosen_link() {
+    let config = Config {
+      wired_serial: Some("phone123".into()),
+      network_address: Some("phone.local:5555".into()),
+      ..Config::default()
+    };
+    for (mode, target, other) in [
+      (Mode::Wired, "phone123", "phone.local:5555"),
+      (Mode::Wireless, "phone.local:5555", "phone123"),
+    ] {
+      let runtime = Runtime::new(
+        config.clone(),
+        DaemonOptions {
+          mode: Some(mode),
+          ..Default::default()
         },
       )
-      .await
       .unwrap();
-      assert_eq!(result, expected);
+      let preview = runtime.command_preview();
+      assert!(preview.contains(&format!("adb -s {target} push")));
+      assert!(preview.contains(&format!("scrcpy --serial {target} --no-video")));
+      assert!(!preview.contains(other));
+      assert_eq!(
+        runtime.config.network_address.is_some(),
+        mode == Mode::Wireless
+      );
+      assert!(preview.contains("clipboard_autosync=true"));
     }
-    assert_eq!(adb_starts, 1);
-    let error = select_transport::<()>(
-      Some(Mode::Auto),
-      || bail!("unplugged"),
-      async || bail!("offline"),
-    )
-    .await
-    .unwrap_err();
-    let message = format!("{error:#}");
-    assert!(message.contains("offline") && message.contains("unplugged"));
+  }
+
+  #[test]
+  fn wired_rejects_network_targets_and_respects_disabled_sharing() {
+    let options = || DaemonOptions {
+      mode: Some(Mode::Wired),
+      ..Default::default()
+    };
+    let mut config = Config {
+      clipboard: false,
+      ..Config::default()
+    };
+    for serial in [
+      "phone.local:5555",
+      "adb-x._adb-tls-connect._tcp",
+      "emulator-5554",
+    ] {
+      config.wired_serial = Some(serial.into());
+      assert!(Runtime::new(config.clone(), options()).is_err());
+    }
+    config.wired_serial = Some("physical".into());
+    assert!(
+      Runtime::new(config, options())
+        .unwrap()
+        .command_preview()
+        .contains("clipboard_autosync=false")
+    );
   }
 
   #[tokio::test(flavor = "current_thread")]
@@ -2034,7 +2072,7 @@ WINDOW MANAGER DISPLAY CONTENTS
       Ok(())
     }
 
-    fn set_key(&mut self, _linux_key: u32, _pressed: bool) -> Result<()> {
+    async fn set_key(&mut self, _linux_key: u32, _pressed: bool) -> Result<()> {
       Ok(())
     }
 

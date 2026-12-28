@@ -1,5 +1,6 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod aoa;
+mod clipboard;
 mod config;
 mod edge;
 mod hid;
@@ -39,7 +40,7 @@ enum Command {
   Daemon {
     #[command(flatten)]
     options: runtime::DaemonOptions,
-    /// Preview the selected transports without capturing input.
+    /// Preview the selected transport without capturing input.
     #[arg(long)]
     dry_run: bool,
   },
@@ -109,6 +110,11 @@ fn init_logging() {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn rejects_automatic_transport_fallback() {
+    assert!(Cli::try_parse_from(["android-kvm", "daemon", "--mode", "auto"]).is_err());
+  }
 
   #[test]
   fn parses_android_edge_override() {

@@ -69,6 +69,14 @@ impl<T: HidTransport> HidControl<T> {
     Ok(())
   }
 
+  pub fn ctrl_only(&mut self) -> bool {
+    // Left and right Control are bits 0 and 4 in a boot keyboard report.
+    matches!(
+      self.keyboard.usb_input_report(),
+      [0x01 | 0x10 | 0x11, 0, 0, ..]
+    )
+  }
+
   pub fn set_key(&mut self, linux_key: u32, pressed: bool) -> Result<()> {
     let Some(key) = keyboard_key(linux_key) else {
       return Ok(());

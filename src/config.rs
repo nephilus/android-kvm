@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -32,7 +33,9 @@ pub struct Config {
   pub power_on_on_connect: bool,
   pub adb_binary: String,
   pub network_address: Option<String>,
+  pub wired_serial: Option<String>,
   pub usb_aoa: Option<UsbAoaConfig>,
+  pub clipboard: bool,
   pub android_width: Option<i32>,
   pub android_height: Option<i32>,
   pub scrcpy_server_path: Option<String>,
@@ -54,13 +57,78 @@ impl Default for Config {
       power_on_on_connect: false,
       adb_binary: "adb".to_string(),
       network_address: None,
+      wired_serial: None,
       usb_aoa: None,
+      clipboard: true,
       android_width: None,
       android_height: None,
       scrcpy_server_path: None,
       control_port: 0,
       scrcpy: ScrcpyConfig::default(),
     }
+  }
+}
+
+// Named phones share the desktop preferences, never another phone's endpoints.
+#[derive(Deserialize)]
+struct Setup {
+  device: Option<String>,
+  #[serde(default)]
+  devices: BTreeMap<String, Device>,
+  #[serde(flatten)]
+  config: Config,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+struct Device {
+  serial: String,
+  network_address: Option<String>,
+  vendor_id: Option<u16>,
+  width: Option<i32>,
+  height: Option<i32>,
+}
+
+impl Setup {
+  fn resolve(mut self) -> Result<Config> {
+    let mut config = self.config;
+    if self.devices.is_empty() && self.device.is_none() {
+      return Ok(config);
+    }
+    if config.usb_aoa.is_some()
+      || config.wired_serial.is_some()
+      || config.network_address.is_some()
+      || config.scrcpy.serial.is_some()
+    {
+      bail!("put all phone targets in [devices.NAME] when using named devices");
+    }
+    if self.devices.keys().any(|name| {
+      name.is_empty()
+        || name.len() > 18
+        || !name
+          .bytes()
+          .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    }) {
+      bail!("use 1–18 ASCII letters, digits, hyphens or underscores for each device name");
+    }
+    let name = self
+      .device
+      .context("set device to a configured phone name")?;
+    let phone = self.devices.remove(&name).context("unknown device")?;
+    config.network_address = phone.network_address;
+    match (phone.vendor_id, phone.width, phone.height) {
+      (Some(vendor_id), Some(width), Some(height)) => {
+        config.usb_aoa = Some(UsbAoaConfig {
+          vendor_id,
+          width,
+          height,
+          serial: phone.serial,
+        });
+      }
+      (None, None, None) => config.wired_serial = Some(phone.serial),
+      _ => bail!("configure vendor-id, width and height together for USB AOA"),
+    }
+    Ok(config)
   }
 }
 
@@ -78,7 +146,17 @@ impl Config {
 
     let raw = fs::read_to_string(&path)
       .with_context(|| format!("failed to read config at {}", path.display()))?;
-    toml::from_str(&raw).with_context(|| format!("failed to parse config at {}", path.display()))
+    toml::from_str::<Setup>(&raw)
+      .with_context(|| format!("failed to parse config at {}", path.display()))?
+      .resolve()
+  }
+
+  pub fn phone_serial(&self) -> Option<&str> {
+    self
+      .usb_aoa
+      .as_ref()
+      .map(|usb| usb.serial.as_str())
+      .or(self.wired_serial.as_deref())
   }
 
   pub fn validate(&self) -> Result<()> {
@@ -102,6 +180,11 @@ impl Config {
     }
     if let Some(address) = &self.network_address {
       validate_network_address(address)?;
+    }
+    if let Some(serial) = &self.wired_serial
+      && (serial.trim().is_empty() || self.usb_aoa.is_some())
+    {
+      bail!("use wired-serial only for a pinned phone without [usb-aoa]");
     }
     if let Some(usb) = &self.usb_aoa {
       if !cfg!(any(target_os = "linux", target_os = "macos")) {
@@ -295,6 +378,39 @@ height = 1968
     config.usb_aoa.as_mut().unwrap().height = 1968;
     config.usb_aoa.as_mut().unwrap().serial.clear();
     assert!(config.validate().is_err());
+  }
+
+  #[test]
+  fn named_devices_do_not_inherit_each_others_transports() {
+    let profiles = r#"
+clipboard = false
+android-edge = "bottom"
+[devices.Fold]
+serial = "first"
+network-address = "fold.local:37123"
+vendor-id = 0x04e8
+width = 2184
+height = 1968
+[devices.Tablet]
+serial = "second"
+"#;
+    let resolve = |selection: &str| {
+      toml::from_str::<Setup>(&format!("{selection}\n{profiles}"))
+        .unwrap()
+        .resolve()
+    };
+    let fold = resolve("device = 'Fold'").unwrap();
+    assert_eq!(fold.phone_serial(), Some("first"));
+    assert_eq!(fold.network_address.as_deref(), Some("fold.local:37123"));
+    assert_eq!(fold.usb_aoa.unwrap().width, 2184);
+    let tablet = resolve("device = 'Tablet'").unwrap();
+    assert_eq!(tablet.phone_serial(), Some("second"));
+    assert!(tablet.network_address.is_none() && tablet.usb_aoa.is_none());
+    assert_eq!(tablet.android_edge, Edge::Bottom);
+    assert!(!tablet.clipboard);
+    assert!(resolve("").is_err());
+    assert!(resolve("device = 'Missing'").is_err());
+    assert!(resolve("device = 'Tablet'\nnetwork-address = 'fold.local:37123'").is_err());
   }
 
   #[test]

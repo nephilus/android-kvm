@@ -1,11 +1,13 @@
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use tracing::debug;
+use tracing::{debug, warn};
+
+use crate::clipboard;
 
 use crate::hid::{
   HID_ID_KEYBOARD, HID_ID_MOUSE, HidTransport, KEYBOARD_REPORT_DESC, MOUSE_REPORT_DESC,
@@ -25,6 +27,8 @@ struct ScrcpyControl<W> {
 pub struct ScrcpyServerControl {
   process: Child,
   control: ScrcpyControl<TcpStream>,
+  clipboard: bool,
+  reader: tokio::task::JoinHandle<()>,
   adb: String,
   serial: Option<String>,
   socket_name: String,
@@ -38,6 +42,7 @@ pub struct ScrcpyServerOptions<'a> {
   pub server_path: Option<&'a str>,
   pub port: u16,
   pub power_on: bool,
+  pub clipboard: bool,
 }
 
 impl ScrcpyServerControl {
@@ -51,6 +56,7 @@ impl ScrcpyServerControl {
     };
     let socket_name = "scrcpy_<random-scid>";
     let power_on = scrcpy_bool_option("power_on", options.power_on);
+    let autosync = scrcpy_bool_option("clipboard_autosync", options.clipboard);
 
     [
       shell_words(adb_words(options.adb, options.serial).chain([
@@ -79,7 +85,7 @@ impl ScrcpyServerControl {
         "send_dummy_byte=false",
         "send_device_meta=false",
         "send_frame_meta=false",
-        "clipboard_autosync=false",
+        &autosync,
         "cleanup=false",
         &power_on,
       ])),
@@ -98,6 +104,16 @@ impl ScrcpyServerControl {
     let socket_name = format!("scrcpy_{scid:08x}");
     let device_server_path = "/data/local/tmp/scrcpy-server.jar";
     let power_on = scrcpy_bool_option("power_on", options.power_on);
+    let mut share = options.clipboard;
+    if share
+      && (std::env::var_os("WAYLAND_DISPLAY").is_none()
+        || which("wl-copy").is_err()
+        || which("wl-paste").is_err())
+    {
+      warn!("clipboard sharing needs Wayland and wl-clipboard");
+      share = false;
+    }
+    let autosync = scrcpy_bool_option("clipboard_autosync", share);
 
     ensure_success(
       adb_command(options.adb, options.serial)
@@ -152,7 +168,7 @@ impl ScrcpyServerControl {
         "send_dummy_byte=false",
         "send_device_meta=false",
         "send_frame_meta=false",
-        "clipboard_autosync=false",
+        &autosync,
         "cleanup=false",
         &power_on,
       ])
@@ -174,28 +190,34 @@ impl ScrcpyServerControl {
     // the UHID mouse exists; both devices are destroyed before the server
     // stops so the soft keyboard is usable again on the host.
     let mut control = ScrcpyControl::new(stream);
-    if let Err(error) = control
+    let reader = match control
       .create_mouse()
       .and_then(|_| control.create_keyboard())
+      .and_then(|()| control.writer.try_clone())
       .context("failed to create UHID input devices")
     {
-      if let Err(kill_error) = process.kill() {
-        debug!(error = %kill_error, "failed to kill scrcpy server after UHID setup failure");
+      Ok(stream) => clipboard::listen(stream, share),
+      Err(error) => {
+        if let Err(kill_error) = process.kill() {
+          debug!(error = %kill_error, "failed to kill scrcpy server after UHID setup failure");
+        }
+        let _ = process.wait();
+        let _ = adb_command(options.adb, options.serial)
+          .args([
+            "reverse",
+            "--remove",
+            &format!("localabstract:{socket_name}"),
+          ])
+          .status();
+        return Err(error);
       }
-      let _ = process.wait();
-      let _ = adb_command(options.adb, options.serial)
-        .args([
-          "reverse",
-          "--remove",
-          &format!("localabstract:{socket_name}"),
-        ])
-        .status();
-      return Err(error);
-    }
+    };
 
     Ok(Self {
       process,
       control,
+      clipboard: share,
+      reader,
       adb: options.adb.to_string(),
       serial: options.serial.map(str::to_string),
       socket_name,
@@ -205,6 +227,17 @@ impl ScrcpyServerControl {
 
   pub fn send_report(&mut self, id: u16, data: &[u8]) -> Result<()> {
     self.control.send_report(id, data)
+  }
+
+  pub async fn before_paste(&mut self) -> Result<bool> {
+    if !self.clipboard {
+      return Ok(true);
+    }
+    clipboard::before_paste(&mut self.control.writer).await
+  }
+
+  pub async fn disconnected(&mut self) {
+    let _ = (&mut self.reader).await;
   }
 
   pub fn stop(&mut self) -> Result<()> {
@@ -218,6 +251,8 @@ impl ScrcpyServerControl {
     if let Err(e) = self.control.destroy_mouse() {
       debug!(error = %e, "failed to send UHID mouse destroy during stop");
     }
+    self.reader.abort();
+    let _ = self.control.writer.shutdown(Shutdown::Both);
     if let Err(e) = self.process.kill() {
       debug!(error = %e, "failed to kill scrcpy server process");
     }
@@ -597,6 +632,25 @@ mod tests {
   }
 
   #[test]
+  fn paste_accepts_either_control_but_not_other_shortcuts_or_held_keys() {
+    for ctrl in [29, 97] {
+      let mut out = Vec::new();
+      let mut control = input(&mut out);
+      assert!(!control.ctrl_only());
+      control.set_key(ctrl, true).unwrap();
+      assert!(control.ctrl_only());
+      for key in [42, 56, 47] {
+        control.set_key(key, true).unwrap();
+        assert!(!control.ctrl_only());
+        control.set_key(key, false).unwrap();
+        assert!(control.ctrl_only());
+      }
+      control.set_key(ctrl, false).unwrap();
+      assert!(!control.ctrl_only());
+    }
+  }
+
+  #[test]
   fn maps_esc_to_usb_hid_instead_of_release_shortcut() {
     let mut out = Vec::new();
     input(&mut out).set_key(1, true).unwrap();
@@ -613,6 +667,7 @@ mod tests {
       server_path: Some("/tmp/scrcpy-server"),
       port: 27183,
       power_on: false,
+      clipboard: false,
     });
 
     assert!(preview.contains("adb-test -s device-1 push --sync /tmp/scrcpy-server"));
@@ -635,6 +690,7 @@ mod tests {
       server_path: None,
       port: 0,
       power_on: true,
+      clipboard: true,
     });
 
     assert!(preview.contains("power_on=true"));
