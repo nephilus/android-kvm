@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+fail() { echo "android-kvm-update: $*" >&2; exit 1; }
+[[ $# == 0 ]] || fail 'Usage: android-kvm-update'
+[[ $(uname -sm) == 'Linux x86_64' ]] || fail 'This release requires Linux x86-64.'
+
+bin=$HOME/.local/bin
+unit=android-kvm.service
+asset=android-kvm-linux-x86_64
+url=https://github.com/nephilus/android-kvm/releases/latest/download
+mkdir -p "$bin"
+exec 9>"$bin/.android-kvm-update.lock"
+flock -n 9 || fail 'An update is already running.'
+work=$(mktemp -d "$bin/.android-kvm.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+cd "$work"
+
+fetch() {
+  curl --proto '=https' --fail --silent --show-error --location --max-time 90 \
+    --max-filesize "$2" --output "$1" "$url/$1"
+}
+
+fetch SHA256SUMS 16384
+hash=$(awk -v file="$asset" '$2 == file {print $1}' SHA256SUMS)
+[[ $hash =~ ^[a-f0-9]{64}$ ]] || fail 'Invalid release checksum list.'
+current=$bin/android-kvm
+if [[ -x $current && $(sha256sum < "$current") == "$hash  -" ]]; then
+  echo 'Android KVM is up to date.'
+  exit 0
+fi
+
+fetch "$asset" 67108864
+printf '%s  %s\n' "$hash" "$asset" | sha256sum --check -
+chmod 755 "$asset"
+version=$("./$asset" --version)
+
+# The service consumes a one-shot mode request on startup, just like the widget.
+status=${XDG_RUNTIME_DIR:?}/android-kvm.status
+request=$XDG_RUNTIME_DIR/android-kvm.mode
+[[ $(systemctl --user show "$unit" -p ExecStart --value) == "{ path=$current ; "* ]] ||
+  fail 'Install the release service pointing at ~/.local/bin/android-kvm first.'
+mode=
+case $(systemctl --user show "$unit" -p ActiveState --value) in
+  inactive|failed) ;;
+  active)
+    mode=$(<"$status")
+    case $mode in
+      usb|wired|wireless) ;;
+      *) fail 'Return control to the laptop before updating.' ;;
+    esac
+    "./$asset" daemon --mode "$mode" --dry-run >/dev/null
+    [[ -x $current && ! -e $request && $(<"$status") == "$mode" ]] || fail 'Mode change in progress. Try again.'
+    ln "$current" previous
+    ;;
+  *) fail 'Service is changing state. Try again.' ;;
+esac
+
+restart() {
+  # Never overwrite a pending widget request or leave ADB enabled for a later start.
+  local pending result=0 pid i
+  pending=$(mktemp "$XDG_RUNTIME_DIR/.android-kvm.mode.XXXXXXXX") || return 1
+  if printf 'ANDROID_KVM_MODE=%s\n' "$mode" > "$pending" && ln "$pending" "$request"; then
+    systemctl --user restart "$unit" || result=$?
+    if [[ $pending -ef $request ]]; then rm -f "$request"; fi
+  else
+    result=1
+  fi
+  rm -f "$pending"
+  (( result == 0 )) || return 1
+  # The daemon writes status only after it has registered the screen edge.
+  pid=$(systemctl --user show "$unit" -p MainPID --value) || return 1
+  for ((i = 0; i < 50; i++)); do
+    [[ /proc/$pid/exe -ef $current ]] || return 1
+    if [[ -s $status && $(<"$status") == "$mode"* ]]; then return 0; fi
+    sleep 0.1
+  done
+  return 1
+}
+
+mv -fT "$asset" "$current"
+if [[ -n $mode ]] && ! restart; then
+  mv -fT previous "$current"
+  restart || fail 'Restored the previous binary. Check systemctl --user status android-kvm.service.'
+  fail 'Startup failed. Restored the previous version.'
+fi
+echo "Installed $version."

@@ -34,6 +34,8 @@
 - [Guarantees](#guarantees)
 - [Platforms](#platforms)
 - [Operation](#operation)
+  - [Install on Omarchy](#install-on-omarchy)
+  - [Update the daemon](#update-the-daemon)
   - [USB without debugging](#usb-without-debugging)
   - [ADB and clipboard](#adb-and-clipboard)
   - [Multiple phones](#multiple-phones)
@@ -83,16 +85,16 @@ and device backends.
 
 | Host | Capture backend | Packaging |
 | --- | --- | --- |
-| Linux, Wayland | Layer shell or the [input-capture portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.InputCapture.html) | Nix |
-| Linux, X11 | X11 | Nix |
+| Linux, Wayland | Layer shell or the [input-capture portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.InputCapture.html) | x86-64 binary, Nix |
+| Linux, X11 | X11 | x86-64 binary, Nix |
 | macOS | Native, needs Accessibility and Input Monitoring | Nix, Intel and Apple Silicon |
 | Windows | Native | Cargo only |
 
 ## Operation
 
-Use the `feat/usb-aoa-fallback` branch of this fork for the three connection
-modes and the [Omarchy widget](#omarchy-bar-widget). From that checkout,
-build with `cargo build --release --locked` or run with Nix:
+On Linux x86-64, [install the release](#install-on-omarchy) without Rust
+or a source checkout. To build from source, use this fork's
+`feat/usb-aoa-fallback` branch with `cargo build --release --locked` or Nix:
 
 ```sh
 nix run . -- check              # ADB dependencies
@@ -102,6 +104,67 @@ nix run . -- daemon
 
 The flake exports a package and a [Home Manager](https://github.com/nix-community/home-manager) module. Options are listed in the
 [configuration reference](https://github.com/DivitMittal/android-kvm/wiki/Configuration).
+
+### Install on Omarchy
+
+The [latest release](https://github.com/nephilus/android-kvm/releases/latest)
+includes the Linux x86-64 daemon, updater, user service and SHA-256 checksums.
+The service already includes the Omarchy settings. The following commands
+are for a **new install** with Bash, curl, coreutils and systemd:
+
+```bash
+(
+  set -euo pipefail
+  unit="$HOME/.config/systemd/user/android-kvm.service"
+  if [[ -e $unit || -L $unit || -d $unit.d ]]; then
+    echo "Existing service found. See the migration instructions first." >&2
+    exit 1
+  fi
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  cd "$tmp"
+  for file in SHA256SUMS android-kvm-update android-kvm.service; do
+    curl --proto '=https' -fsSL --max-time 60 -o "$file" \
+      "https://github.com/nephilus/android-kvm/releases/latest/download/$file"
+  done
+  for file in android-kvm-update android-kvm.service; do
+    hash=$(awk -v file="$file" '$2 == file {print $1}' SHA256SUMS)
+    [[ $hash =~ ^[a-f0-9]{64}$ ]]
+    printf '%s  %s\n' "$hash" "$file" | sha256sum --check -
+  done
+  install -Dm755 android-kvm-update "$HOME/.local/bin/android-kvm-update"
+  install -Dm644 android-kvm.service "$unit"
+  systemctl --user daemon-reload
+  "$HOME/.local/bin/android-kvm-update"
+)
+```
+
+Install the [widget](#omarchy-bar-widget), add a phone and select a mode.
+The service stays off until you start it. To start USB AOA at login after
+configuring an AOA phone, run `systemctl --user enable --now android-kvm.service`.
+
+**Migrating from a source build:** Switch KVM **Off** first. Back up the old
+`~/.config/systemd/user/android-kvm.service` and its `.service.d` directory
+outside the systemd unit directory, then run the installation above. Review
+and reapply any custom settings, but don't reinstall the `omarchy.conf`
+symlink. Phone profiles and ADB trust are independent of the executable.
+
+### Update the daemon
+
+```sh
+android-kvm-update
+```
+
+Run this from the laptop, not while controlling the phone. It checks the
+latest stable release, skips an identical binary and verifies the checksum
+before replacing `~/.local/bin/android-kvm`. An active service restarts in
+the same mode. If the new daemon cannot register its screen edge, the updater
+restores the previous binary. **Off** stays off. Nothing polls for updates.
+The command needs `flock` (util-linux) and `~/.local/bin` on `PATH`.
+
+To publish a new version from the fork, bump the Cargo package version and
+lockfile, then push a matching `vMAJOR.MINOR.PATCH` tag from the release
+commit. The release workflow tests the daemon and publishes the four files.
 
 ### USB without debugging
 
@@ -199,12 +262,12 @@ a phone, remove its table and select a remaining name.
 ### Omarchy bar widget
 
 The [Omarchy widget](https://github.com/nephilus/omarchy-android-kvm) needs
-the `feat/usb-aoa-fallback` branch of [this fork](https://github.com/nephilus/android-kvm/tree/feat/usb-aoa-fallback),
-not the upstream daemon. Install Python 3.11 or newer. For wireless discovery,
-install `avahi`, `python-dbus` and `python-gobject` and start `avahi-daemon.service`.
+[this fork's release](#install-on-omarchy), not the upstream daemon. Install
+Python 3.11 or newer. For wireless discovery, install `avahi`, `python-dbus`
+and `python-gobject` and start `avahi-daemon.service`.
 
-Configure `[usb-aoa]` and point the `android-kvm.service` user service at this
-build's `android-kvm daemon`. From the fork checkout, install the service drop-in:
+**Source builds only:** Point the `android-kvm.service` user service at your
+build's `android-kvm daemon`. From the fork checkout, install the drop-in:
 
 ```sh
 mkdir -p ~/.config/systemd/user/android-kvm.service.d
@@ -213,14 +276,14 @@ systemctl --user daemon-reload
 systemctl --user restart android-kvm.service
 ```
 
-Then install the widget:
+**All installs:** Install the widget:
 
 ```sh
 omarchy plugin add https://github.com/nephilus/omarchy-android-kvm.git --enable
 ```
 
-Run `omarchy plugin update nephilus.android-kvm` to update the widget.
-This does not rebuild or restart the Android KVM daemon.
+Run `omarchy plugin update nephilus.android-kvm` to update the widget and
+[`android-kvm-update`](#update-the-daemon) to update the release binary.
 
 Click the phone icon to choose **USB AOA** (default), **USB ADB**,
 **Wireless ADB** or **Off**. **Off** stops edge capture. Rebuild the daemon

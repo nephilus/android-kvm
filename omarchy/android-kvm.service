@@ -1,0 +1,14 @@
+[Unit]
+Description=Android-KVM - share keyboard and mouse with Android at the screen edge
+PartOf=graphical-session.target
+After=graphical-session.target hypr-screen.service
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/android-kvm daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
+

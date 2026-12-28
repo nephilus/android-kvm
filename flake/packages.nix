@@ -6,7 +6,7 @@
   }: {
     packages.default = pkgs.rustPlatform.buildRustPackage {
       pname = "android-kvm";
-      version = "0.1.0";
+      version = (builtins.fromTOML (builtins.readFile ../Cargo.toml)).package.version;
       src = self;
       cargoLock = {
         lockFile = ../Cargo.lock;

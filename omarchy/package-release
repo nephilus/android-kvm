@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Run from the repository root with a new output directory.
+set -euo pipefail
+
+tag=${1:?expected version tag, e.g. v0.2.0}
+dist=${2:?expected new release directory}
+[[ $(uname -sm) == 'Linux x86_64' ]] || { echo 'Expected Linux x86-64' >&2; exit 1; }
+cargo build --release --locked --bin android-kvm
+binary=${CARGO_TARGET_DIR:-target}/release/android-kvm
+if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || $("$binary" --version) != "android-kvm ${tag#v}" ]]; then
+  echo "Tag $tag does not match the binary version" >&2
+  exit 1
+fi
+
+mkdir -- "$dist"
+install -m755 "$binary" "$dist/android-kvm-linux-x86_64"
+install -m755 omarchy/android-kvm-update "$dist/"
+# Distribute a standalone unit, with the same mode handling as source installs.
+cat omarchy/android-kvm.service omarchy/android-kvm.service.d/omarchy.conf > "$dist/android-kvm.service"
+cd "$dist"
+bash -n android-kvm-update
+sha256sum android-kvm-linux-x86_64 android-kvm-update android-kvm.service > SHA256SUMS
+sha256sum --check SHA256SUMS
