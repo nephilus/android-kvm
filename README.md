@@ -34,6 +34,8 @@
 - [Guarantees](#guarantees)
 - [Platforms](#platforms)
 - [Operation](#operation)
+  - [USB without debugging](#usb-without-debugging)
+  - [Omarchy bar widget](#omarchy-bar-widget)
 - [Constraints](#constraints)
 - [License](#license)
 
@@ -130,23 +132,37 @@ scrcpy control when a mode is selected.
 
 The [Omarchy widget](https://github.com/nephilus/omarchy-android-kvm) needs
 the `feat/usb-aoa-fallback` branch of [this fork](https://github.com/nephilus/android-kvm/tree/feat/usb-aoa-fallback),
-not the upstream daemon. Configure `[usb-aoa]` and point the `android-kvm.service`
-user service at this build's `android-kvm daemon`. From the fork checkout:
+not the upstream daemon. The phone position selector requires Python 3.11 or newer.
+
+Configure `[usb-aoa]` and point the `android-kvm.service` user service at this
+build's `android-kvm daemon`. From the fork checkout, install the service drop-in:
 
 ```sh
 mkdir -p ~/.config/systemd/user/android-kvm.service.d
 ln -s "$PWD/omarchy/android-kvm.service.d/omarchy.conf" ~/.config/systemd/user/android-kvm.service.d/
 systemctl --user daemon-reload
 systemctl --user restart android-kvm.service
+```
+
+Then install the widget:
+
+```sh
 omarchy plugin add https://github.com/nephilus/omarchy-android-kvm.git --enable
 ```
 
 Run `omarchy plugin update nephilus.android-kvm` to update the widget.
 This does not rebuild or restart the Android KVM daemon.
 
-Click the phone icon for **USB only**, **Auto (USB first)**, **Wireless only**
-or **Off**. Your selection stays active until you change it or the service
-restarts. The default at startup is **USB only**. **Off** stops edge capture.
+Click the phone icon to choose **USB only**, **Auto (USB first)**,
+**Wireless only** or **Off**. Modes do not time out. Starting the service
+outside the widget defaults to **USB only**. **Off** stops edge capture.
+
+Under **Phone position**, choose **← Left**, **↑ Above**, **↓ Below** or
+**→ Right** (default). For a phone on your left, select **←** and push the
+pointer past the laptop's left edge. The widget saves `android-edge` in
+`~/.config/android-kvm/config.toml` and highlights the selected arrow.
+Changing position briefly restarts an active KVM in the same mode. If KVM is
+**Off**, the new position takes effect the next time you turn it on.
 
 Auto and Wireless use a separate ADB server with mDNS auto-connect disabled.
 Select **USB only** or **Off** to stop that server. The widget does not change
